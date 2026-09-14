@@ -12,4 +12,5 @@ namespace RendererScene {
     std::shared_ptr<Renderer> HeterogeneousBunny();
 
     std::shared_ptr<Renderer> SpaichingenHill();
+    std::shared_ptr<Renderer> McLaren();
 }

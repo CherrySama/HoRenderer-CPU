@@ -13,6 +13,81 @@
 
 namespace RendererScene
 {    
+    std::shared_ptr<Renderer> McLaren()
+    {
+        CameraParams camParams = { 16.0f / 9.0f,
+                                   900,
+                                   36.0f,
+                                   Vector3f(4.8f, 2.7f, -6.2f),
+                                   Vector3f(0.0f, 0.0f, -0.4f),
+                                   Vector3f(0.0f, 1.0f, 0.0f),
+                                   0.0f,
+                                   1.0f,
+                                   -1};
+        std::unique_ptr<Camera> camera = std::make_unique<Camera>();
+        camera->Create(camParams);
+
+        std::unique_ptr<Integrator> integrator = std::make_unique<Integrator>(camera->image_width, camera->image_height, 12, 12);
+        std::unique_ptr<Sampler> sampler = std::make_unique<Sampler>(FilterType::GAUSSIAN);
+        std::unique_ptr<Scene> scene = std::make_unique<Scene>();
+
+        // material
+        auto groundMaterial = std::make_shared<Diffuse>(Vector3f(0.3f));
+        auto emitMaterial = std::make_shared<Emission>(Vector3f(6.0f));
+
+        // model and material bindings
+        auto fm = FileManager::getInstance();
+        fm->init();
+        auto data = LoadOBJ(fm->getModelPath("mclaren/f1_2021_mclaren_mcl35m.obj"));
+        MeshMaterialBindings bindings;
+        const auto rough_paint = std::make_shared<SolidTexture>(Vector3f(0.22f));
+        const auto rough_rubber = std::make_shared<SolidTexture>(Vector3f(0.65f));
+        const auto specular = std::make_shared<SolidTexture>(Vector3f(1.0f));
+        std::vector<bool> used(data.slots.size(), false);
+        for (size_t slot : data.material_slots) used[slot] = true;
+        for (size_t i = 0; i < data.slots.size(); ++i) {
+            if (!used[i]) continue;
+            const auto& slot = data.slots[i];
+            std::shared_ptr<Texture> color = std::make_shared<SolidTexture>(slot.diffuse_color);
+            if (!slot.diffuse_texture_path.empty()) {
+                auto image = std::make_shared<ImageTexture>(slot.diffuse_texture_path);
+                if (!image->IsLoaded())
+                    throw std::runtime_error("McLaren texture failed to load: " + slot.diffuse_texture_path);
+                color = std::make_shared<ScaledTexture>(image, slot.diffuse_color);
+            }
+            // Authored choices for this example, NOT a conversion of Ns/Ks/d.
+            // mat6/mat7 reference tread/tyrewall textures in this particular asset.
+            if (slot.name == "mat6" || slot.name == "mat7" || slot.name == "mat4")
+                bindings.overrides[slot.name] = std::make_shared<Diffuse>(color, rough_rubber);
+            else
+                bindings.overrides[slot.name] = std::make_shared<Plastic>(color, specular,
+                    rough_paint, rough_paint, 1.49f, 1.0f);
+        }
+        scene->Add(std::make_shared<Mesh>(std::move(data), bindings));
+
+        // ground
+        scene->Add(std::make_shared<Quad>(Vector3f(-20.0f, -0.57f, -20.0f),
+                                          Vector3f(0.0f, 0.0f, 40.0f),
+                                          Vector3f(40.0f, 0.0f, 0.0f),
+                                          Transform(),
+                                          groundMaterial));
+
+        // direct light
+        auto key = std::make_shared<Quad>(Vector3f(-3.0f, 6.0f, -4.0f),
+                                          Vector3f(6.0f, 0.0f, 0.0f),
+                                          Vector3f(0.0f, 0.0f, 8.0f),
+                                          Transform(),
+                                          emitMaterial);
+        scene->AddLights(std::make_shared<QuadAreaLight>(key));
+
+        scene->BuildBVH();
+        scene->BuildLightTable();
+        return std::make_shared<Renderer>(std::move(camera),
+                                          std::move(integrator),
+                                          std::move(sampler),
+                                          std::move(scene));
+    }
+
     std::shared_ptr<Renderer> CornellBox()
     {
         CameraParams camParams = { 1.0f,

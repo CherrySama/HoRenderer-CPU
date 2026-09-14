@@ -2,8 +2,6 @@
     Created by Yinghao He on 2025-05-18
 */
 #include "Shape.hpp"
-#define TINYOBJLOADER_IMPLEMENTATION
-#include "tiny_obj_loader.h"
 
 namespace {
 
@@ -255,150 +253,99 @@ void Box::CreateSides(const Vector3f& center, const Vector3f& dimensions, const 
     }
 }
 
-Mesh::Mesh(const std::string &obj_path, const Transform &transform, std::shared_ptr<Material> material, int interior_medium_id, int exterior_medium_id) : mat(material), interior_id(interior_medium_id), exterior_id(exterior_medium_id)
+Mesh::Mesh(const std::string& obj_path, const Transform& transform,
+           std::shared_ptr<Material> material, int interior_medium_id, int exterior_medium_id)
+    : Mesh(LoadOBJ(obj_path),
+           MeshMaterialBindings{material, {}, !material && interior_medium_id != exterior_medium_id},
+           transform, interior_medium_id, exterior_medium_id)
 {
-    // initial Embree device
-    embree_device = rtcNewDevice(nullptr);
-    if (!embree_device) {
-        std::cerr << "Failed to create Embree device" << std::endl;
-        return;
+}
+
+Mesh::Mesh(MeshData data, const MeshMaterialBindings& bindings, const Transform& transform,
+           int interior_medium_id, int exterior_medium_id)
+    : vertices(std::move(data.vertices)), normals(std::move(data.normals)),
+      texcoords(std::move(data.texcoords)), indices(std::move(data.indices)),
+      triangle_material_slots(std::move(data.material_slots)),
+      interior_id(interior_medium_id), exterior_id(exterior_medium_id)
+{
+    if (vertices.empty() || indices.empty() || triangle_material_slots.size() != indices.size() ||
+        (!normals.empty() && normals.size() != vertices.size()) ||
+        (!texcoords.empty() && texcoords.size() != vertices.size()))
+        throw std::invalid_argument("Invalid MeshData array sizes");
+    for (const auto& triangle : indices)
+        for (int v = 0; v < 3; ++v)
+            if (triangle[v] < 0 || static_cast<size_t>(triangle[v]) >= vertices.size())
+                throw std::invalid_argument("Mesh triangle vertex index out of range");
+
+    materials.assign(data.slots.size(), bindings.all);
+    std::map<std::string, size_t> names;
+    for (size_t i = 0; i < data.slots.size(); ++i)
+        if (!names.emplace(data.slots[i].name, i).second)
+            throw std::invalid_argument("Duplicate mesh material slot: " + data.slots[i].name);
+    if (bindings.medium_boundary &&
+        (interior_id == exterior_id || bindings.all || !bindings.overrides.empty()))
+        throw std::invalid_argument("A mesh medium boundary requires different medium IDs and no surface bindings");
+    for (const auto& [name, material] : bindings.overrides) {
+        const auto slot = names.find(name);
+        if (slot == names.end()) throw std::invalid_argument("Unknown mesh material slot: " + name);
+        if (!material) throw std::invalid_argument("Null mesh material override: " + name);
+        materials[slot->second] = material;
+    }
+    for (size_t slot : triangle_material_slots) {
+        if (slot >= materials.size()) throw std::invalid_argument("Mesh material slot index out of range");
+        if (!materials[slot] && !bindings.medium_boundary)
+            throw std::invalid_argument("Unbound mesh material slot: " +
+                (data.slots[slot].name.empty() ? std::string("<default>") : data.slots[slot].name));
     }
 
-    // load obj
-    if (!LoadOBJ(obj_path)) {
-        std::cerr << "Failed to load OBJ file: " << obj_path << std::endl;
-        return;
-    }
-
-    // calculate surface normal 
     if (normals.empty()) {
+        normals.resize(vertices.size(), Vector3f(0.0f));
         CalculateFaceNormals();
     }
-
-    // apply transform
     ApplyTransform(transform);
-    // calculate AABB
     CalculateBoundingBox();
-    // setup Embree
-    CommitEmbree();
+    // All input/binding validation precedes allocation. Construction failure must
+    // release handles too: C++ does not invoke ~Mesh for a failed constructor.
+    try {
+        embree_device = rtcNewDevice(nullptr);
+        if (!embree_device) throw std::runtime_error("Failed to create Embree device");
+        CommitEmbree();
+    } catch (...) {
+        ReleaseEmbree();
+        throw;
+    }
 }
 
 Mesh::~Mesh()
 {
+    ReleaseEmbree();
+}
+
+void Mesh::ReleaseEmbree()
+{
     if (embree_geometry) rtcReleaseGeometry(embree_geometry);
     if (embree_scene) rtcReleaseScene(embree_scene);
     if (embree_device) rtcReleaseDevice(embree_device);
-}
-
-bool Mesh::LoadOBJ(const std::string& filepath)
-{
-    tinyobj::attrib_t attrib;
-    std::vector<tinyobj::shape_t> shapes;
-    std::vector<tinyobj::material_t> materials;
-    std::string warn, err;
-
-    bool ret = tinyobj::LoadObj(&attrib, &shapes, &materials, &warn, &err, filepath.c_str());
-
-    if (!warn.empty()) {
-        std::cout << "WARN: " << warn << std::endl;
-    }
-
-    if (!err.empty()) {
-        std::cerr << "ERR: " << err << std::endl;
-    }
-
-    if (!ret) {
-        std::cerr << "Failed to load OBJ file: " << filepath << std::endl;
-        return false;
-    }
-
-    std::map<std::tuple<int, int, int>, int> vertex_map;
-    int vertex_count = 0;
-
-    for (const auto& shape : shapes) {
-        for (size_t f = 0; f < shape.mesh.indices.size(); f += 3) {
-            Vector3i triangle;
-
-            for (int v = 0; v < 3; v++) {
-                tinyobj::index_t idx = shape.mesh.indices[f + v];
-
-                auto key = std::make_tuple(idx.vertex_index, idx.normal_index, idx.texcoord_index);
-
-                auto it = vertex_map.find(key);
-                if (it != vertex_map.end()) {
-                    triangle[v] = it->second;
-                } else {
-                    triangle[v] = vertex_count;
-                    vertex_map[key] = vertex_count;
-                    
-                    if (idx.vertex_index >= 0) {
-                        vertices.push_back(Vector3f(
-                            attrib.vertices[3 * idx.vertex_index + 0],
-                            attrib.vertices[3 * idx.vertex_index + 1],
-                            attrib.vertices[3 * idx.vertex_index + 2]
-                        ));
-                    } else {
-                        vertices.push_back(Vector3f(0.0f));
-                    }
-                    
-                    if (idx.normal_index >= 0 && !attrib.normals.empty()) {
-                        normals.push_back(Vector3f(
-                            attrib.normals[3 * idx.normal_index + 0],
-                            attrib.normals[3 * idx.normal_index + 1],
-                            attrib.normals[3 * idx.normal_index + 2]
-                        ));
-                    } else {
-                        normals.push_back(Vector3f(0.0f)); 
-                    }
-                    
-                    if (idx.texcoord_index >= 0 && !attrib.texcoords.empty()) {
-                        texcoords.push_back(Vector2f(
-                            attrib.texcoords[2 * idx.texcoord_index + 0],
-                            attrib.texcoords[2 * idx.texcoord_index + 1]
-                        ));
-                    } else {
-                        texcoords.push_back(Vector2f(0.0f, 0.0f));
-                    }
-                    
-                    vertex_count++;
-                }
-            }
-            
-            indices.push_back(triangle);
-        }
-    }
-
-    if (texcoords.size() == vertices.size()) {
-        bool has_valid_texcoords = false;
-        for (const auto& tc : texcoords) {
-            if (tc.x != 0.0f || tc.y != 0.0f) {
-                has_valid_texcoords = true;
-                break;
-            }
-        }
-        if (!has_valid_texcoords) {
-            texcoords.clear();
-        }
-    }
-
-    std::cout << "Loaded OBJ: " << attrib.vertices.size() / 3 << " original vertices, " 
-              << vertices.size() << " mesh vertices, " << indices.size() << " triangles" << std::endl;
-    
-    return !vertices.empty() && !indices.empty();
+    embree_geometry = nullptr;
+    embree_scene = nullptr;
+    embree_device = nullptr;
 }
 
 void Mesh::CommitEmbree()
 {
     // create scene
     embree_scene = rtcNewScene(embree_device);
+    if (!embree_scene) throw std::runtime_error("Failed to create Embree scene");
     
     // create triangle mesh geometry
     embree_geometry = rtcNewGeometry(embree_device, RTC_GEOMETRY_TYPE_TRIANGLE);
+    if (!embree_geometry) throw std::runtime_error("Failed to create Embree geometry");
 
     // set up geometry buffer
     float* vertex_buffer = (float*)rtcSetNewGeometryBuffer(
         embree_geometry, RTC_BUFFER_TYPE_VERTEX, 0, RTC_FORMAT_FLOAT3, 
         3 * sizeof(float), vertices.size());
+    if (!vertex_buffer) throw std::runtime_error("Failed to allocate Embree vertex buffer");
     
     for (size_t i = 0; i < vertices.size(); i++) {
         vertex_buffer[3 * i + 0] = vertices[i].x;
@@ -410,6 +357,7 @@ void Mesh::CommitEmbree()
     unsigned int* index_buffer = (unsigned int*)rtcSetNewGeometryBuffer(
         embree_geometry, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3,
         3 * sizeof(unsigned int), indices.size());
+    if (!index_buffer) throw std::runtime_error("Failed to allocate Embree index buffer");
     
     for (size_t i = 0; i < indices.size(); i++) {
         index_buffer[3 * i + 0] = indices[i].x;
@@ -420,6 +368,8 @@ void Mesh::CommitEmbree()
     rtcCommitGeometry(embree_geometry);
     rtcAttachGeometry(embree_scene, embree_geometry);
     rtcCommitScene(embree_scene);
+    if (rtcGetDeviceError(embree_device) != RTC_ERROR_NONE)
+        throw std::runtime_error("Failed to commit Embree mesh");
 }
 
 void Mesh::CalculateFaceNormals()
@@ -599,7 +549,7 @@ bool Mesh::isHit(const Ray& r, Vector2f t_interval, Hit_Payload& rec) const
         rec.uv = Vector2f(rayhit.hit.u, rayhit.hit.v);
     }
 
-    rec.mat = mat;
+    rec.mat = materials[triangle_material_slots[rayhit.hit.primID]];
     rec.hit_object = this;
     rec.interior_medium_id = interior_id;
     rec.exterior_medium_id = exterior_id;

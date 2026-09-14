@@ -8,7 +8,8 @@
 enum class TextureType {
     SOLIDCOLOR,
     IMAGE,
-    HDR
+    HDR,
+    SCALED
 };
 
 class Texture {
@@ -30,10 +31,24 @@ private:
     Vector3f color;
 };
 
+// Multiply after the source texture's decoding (e.g. sRGB -> linear).
+class ScaledTexture : public Texture {
+public:
+    ScaledTexture(std::shared_ptr<Texture> source, const Vector3f& scale)
+        : Texture(TextureType::SCALED), source(std::move(source)), scale(scale) {
+        if (!this->source) throw std::invalid_argument("ScaledTexture requires a source");
+    }
+    Vector3f GetColor(float u, float v) const override { return scale * source->GetColor(u, v); }
+private:
+    std::shared_ptr<Texture> source;
+    Vector3f scale;
+};
+
 class ImageTexture : public Texture {
 public:
     ImageTexture(const std::string &filepath);
     Vector3f GetColor(float u, float v) const override;
+    bool IsLoaded() const { return load_success; }
 
 private:
     int width, height, channels;

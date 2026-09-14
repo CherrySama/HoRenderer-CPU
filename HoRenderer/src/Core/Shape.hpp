@@ -6,6 +6,7 @@
 #include "Util.hpp"
 #include "Hittable.hpp"
 #include "Transform.hpp"
+#include "MeshData.hpp"
 
 class Sphere : public Hittable {
 public:
@@ -126,20 +127,28 @@ private:
     void CreateSides(const Vector3f& center, const Vector3f& dimensions, const Transform& transform);
 };
 
+struct MeshMaterialBindings {
+    std::shared_ptr<Material> all;
+    std::map<std::string, std::shared_ptr<Material>> overrides;
+    // Explicitly request no surface scattering; requires different medium IDs.
+    bool medium_boundary = false;
+};
+
 class Mesh : public Hittable {
 public:
-    Mesh() {}
     Mesh(const std::string &obj_path, const Transform &transform = Transform(), std::shared_ptr<Material> material = nullptr, int interior_medium_id = -1, int exterior_medium_id = -1);
+    Mesh(MeshData data, const MeshMaterialBindings& bindings, const Transform& transform = Transform(), int interior_medium_id = -1, int exterior_medium_id = -1);
     ~Mesh();
+    Mesh(const Mesh&) = delete;
+    Mesh& operator=(const Mesh&) = delete;
 
     bool isHit(const Ray& r, Vector2f t_interval, Hit_Payload& rec) const override;
     bool Contains(const Vector3f& point) const;
     AABB getBoundingBox() const override { return bbox; }
-    std::shared_ptr<Material> get_mat() const { return mat; }
 
 private:
-    bool LoadOBJ(const std::string& filepath);
     void CommitEmbree();
+    void ReleaseEmbree();
     void CalculateFaceNormals();
     void ApplyTransform(const Transform& transform);
     void CalculateBoundingBox();
@@ -154,11 +163,12 @@ private:
     std::vector<Vector2f> texcoords; 
     std::vector<Vector3i> indices;      
     
-    RTCDevice embree_device;
-    RTCScene embree_scene; 
-    RTCGeometry embree_geometry;
+    RTCDevice embree_device = nullptr;
+    RTCScene embree_scene = nullptr;
+    RTCGeometry embree_geometry = nullptr;
     
-    std::shared_ptr<Material> mat;
+    std::vector<size_t> triangle_material_slots;
+    std::vector<std::shared_ptr<Material>> materials;
     AABB bbox;  
     int interior_id, exterior_id;
 };

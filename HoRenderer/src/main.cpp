@@ -11,7 +11,8 @@ int main() {
     try {
         // auto renderer = RendererScene::HeterogeneousBunny();
         // auto renderer = RendererScene::CornellBox();
-        auto renderer = RendererScene::SpaichingenHill();
+        // auto renderer = RendererScene::SpaichingenHill();
+        auto renderer = RendererScene::McLaren();
         renderer->Run();
     } catch (const std::exception& error) {
         std::cerr << "Renderer startup failed: " << error.what() << std::endl;

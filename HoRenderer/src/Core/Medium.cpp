@@ -15,13 +15,6 @@ bool IsFiniteNonNegative(const Vector3f& value)
            value.y >= 0.0f && value.z >= 0.0f;
 }
 
-bool IsGrayscale(const Vector3f& value)
-{
-    constexpr float tolerance = 1e-6f;
-    return std::abs(value.x - value.y) <= tolerance &&
-           std::abs(value.x - value.z) <= tolerance;
-}
-
 } // namespace
 
 Vector3f HomogeneousMedium::GetSigmaA(const Vector3f &p) const {
@@ -82,9 +75,10 @@ MediumSample HomogeneousMedium::Sample(const Ray& ray, float max_t, Sampler& sam
 Vector3f HomogeneousMedium::Transmittance(const Ray& ray,
                                           float max_t,
                                           Sampler&) const {
-    return Vector3f(std::exp(-sigma_t.x * max_t),
-                    std::exp(-sigma_t.y * max_t),
-                    std::exp(-sigma_t.z * max_t));
+    // A zero-extinction channel transmits even over an infinite segment.
+    return Vector3f(sigma_t.x == 0.0f ? 1.0f : std::exp(-sigma_t.x * max_t),
+                    sigma_t.y == 0.0f ? 1.0f : std::exp(-sigma_t.y * max_t),
+                    sigma_t.z == 0.0f ? 1.0f : std::exp(-sigma_t.z * max_t));
 }
 
 HeterogeneousMedium::HeterogeneousMedium(std::shared_ptr<DensityField> density_field,
@@ -104,18 +98,21 @@ HeterogeneousMedium::HeterogeneousMedium(std::shared_ptr<DensityField> density_f
     if (!phase_function) {
         throw std::invalid_argument("HeterogeneousMedium requires a phase function");
     }
-    if (!IsFiniteNonNegative(sigma_s_base) || !IsFiniteNonNegative(sigma_a_base)) {
+    if (!IsFiniteNonNegative(sigma_s_base) || !IsFiniteNonNegative(sigma_a_base) ||
+        !IsFiniteNonNegative(sigma_t_base)) {
         throw std::invalid_argument("Medium coefficients must be finite and non-negative");
-    }
-    if (!IsGrayscale(sigma_s_base) || !IsGrayscale(sigma_a_base)) {
-        throw std::invalid_argument("First heterogeneous-medium version supports grayscale coefficients only");
     }
 
     const float max_density = this->density_field->MaxDensity();
     if (!std::isfinite(max_density) || max_density < 0.0f) {
         throw std::invalid_argument("Density majorant must be finite and non-negative");
     }
-    majorant = max_density * sigma_t_base.x;
+    const float max_sigma_t = std::max({sigma_t_base.x, sigma_t_base.y, sigma_t_base.z});
+    majorant = max_density * max_sigma_t;
+    if (!std::isfinite(majorant) ||
+        (max_density > 0.0f && max_sigma_t > 0.0f && majorant == 0.0f)) {
+        throw std::invalid_argument("Extinction majorant is outside the representable range");
+    }
 }
 
 float HeterogeneousMedium::LookupDensity(const Vector3f& p) const
@@ -161,31 +158,39 @@ MediumSample HeterogeneousMedium::Sample(const Ray& ray,
 {
     MediumSample sample;
     Vector2f interval;
-    if (majorant <= Epsilon || !IntersectDensityBounds(ray, max_t, interval)) {
+    if (majorant == 0.0f || !IntersectDensityBounds(ray, max_t, interval)) {
         return sample;
     }
 
-    float t = interval.x;
+    double t = interval.x;
     while (true) {
         const float u = sampler.random_float();
-        t += -std::log(1.0f - u) / majorant;
+        t += -std::log1p(-double(u)) / majorant;
         if (t >= interval.y) {
             return sample;
         }
 
-        const float sigma_t = LookupDensity(ray.at(t)) * sigma_t_base.x;
-        const float acceptance_probability = glm::clamp(sigma_t / majorant,
-                                                         0.0f,
-                                                         1.0f);
+        const float density = LookupDensity(ray.at(static_cast<float>(t)));
+        const Vector3f sigma_t = density * sigma_t_base;
+        // One scalar event distribution serves all three channels. Evaluate
+        // its mean in double so a small nonzero null probability is retained.
+        const double reference_sigma_t =
+            (double(sigma_t.x) + double(sigma_t.y) + double(sigma_t.z)) / 3.0;
+        const double acceptance_probability = reference_sigma_t / majorant;
         if (sampler.random_float() < acceptance_probability) {
             sample.scattered = true;
-            sample.t = t;
-            sample.position = ray.at(t);
-            sample.weight = sigma_t_base.x > Epsilon
-                ? sigma_s_base / sigma_t_base.x
-                : Vector3f(0.0f);
+            sample.t = static_cast<float>(t);
+            sample.position = ray.at(sample.t);
+            // Divide each channel's scattering contribution by M * p(real).
+            sample.weight *= Vector3f(double(density) * Vector3d(sigma_s_base) /
+                                       reference_sigma_t);
             return sample;
         }
+
+        // p(null) = 1 - reference_sigma_t / M. The majorant cancels in
+        // (1 - sigma_t[c] / M) / p(null); retain this weight on escape too.
+        sample.weight *= Vector3f((Vector3d(majorant) - Vector3d(sigma_t)) /
+                                   (double(majorant) - reference_sigma_t));
     }
 }
 
@@ -194,20 +199,20 @@ Vector3f HeterogeneousMedium::Transmittance(const Ray& ray,
                                             Sampler& sampler) const
 {
     Vector2f interval;
-    if (majorant <= Epsilon || !IntersectDensityBounds(ray, max_t, interval)) {
+    if (majorant == 0.0f || !IntersectDensityBounds(ray, max_t, interval)) {
         return Vector3f(1.0f);
     }
 
     Vector3f transmittance(1.0f);
-    float t = interval.x;
+    double t = interval.x;
     while (true) {
         const float u = sampler.random_float();
-        t += -std::log(1.0f - u) / majorant;
+        t += -std::log1p(-double(u)) / majorant;
         if (t >= interval.y) {
             return transmittance;
         }
 
-        const Vector3f sigma_t = GetSigmaT(ray.at(t));
+        const Vector3f sigma_t = GetSigmaT(ray.at(static_cast<float>(t)));
         transmittance *= Vector3f(1.0f) - sigma_t / majorant;
     }
 }

@@ -204,6 +204,7 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
                 }
             }
         } else {
+            path_throughput *= medium_sample.weight;
             float mis_weight = 1.0f;
             if (!never_scattered && !last_event_was_delta) {
                 float env_pdf = 0.0f;
@@ -322,18 +323,21 @@ Vector3f Integrator::CalculateShadowTransmittance(const Ray &shadow_ray,
         Hit_Payload hit;
         bool hit_surface = world.isHit(current_ray, Vector2f(Epsilon, Infinity), hit);
 
-        if (!hit_surface)
-            return target_light_shape ? Vector3f(0.0f) : transmittance;
+        if (!hit_surface && target_light_shape)
+            return Vector3f(0.0f);
 
         // Calculate the current segment's transmittance.
         auto medium = world.GetMedium(medium_id);
 
         if (medium) {
-            transmittance *= medium->Transmittance(current_ray, hit.t, sampler);
+            transmittance *= medium->Transmittance(current_ray, hit_surface ? hit.t : Infinity, sampler);
 
             if (glm::length(transmittance) < 1e-6f) 
                 return Vector3f(0.0f); // Early withdrawal
         }
+
+        if (!hit_surface)
+            return transmittance;
 
         // Check what was hit
         if (!hit.mat) {

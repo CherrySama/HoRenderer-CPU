@@ -31,9 +31,9 @@ Vector3f HenyeyGreensteinPhase::Sample(const Vector3f &wi, const Vector2f &sampl
         cos_theta = 1.0f - 2.0f * sample.x;
     } else {
         //  cos(θ) = (1 + g² - ((1-g²)/(1-g+2g*ξ))²) / (2g)
-        float xi = sample.x;
-        float sqr_term = (1.0f - g * g) / (1.0f - g + 2.0f * g * xi);
-        cos_theta = (1.0f + g * g - sqr_term * sqr_term) / (2.0f * g);
+        const double gd = g;
+        const double sqr_term = (1.0 - gd * gd) / (1.0 - gd + 2.0 * gd * sample.x);
+        cos_theta = float((1.0 + gd * gd - sqr_term * sqr_term) / (2.0 * gd));
     }
     cos_theta = glm::clamp(cos_theta, -1.0f, 1.0f);
 
@@ -54,12 +54,14 @@ Vector3f HenyeyGreensteinPhase::Sample(const Vector3f &wi, const Vector2f &sampl
 
 float HenyeyGreensteinPhase::Evaluate(const Vector3f &wi, const Vector3f &wo) const {
     // ρ(cos θ) = (1-g²) / (4π(1+g²-2g cos θ)^(3/2))
-    float cos_theta = glm::dot(-wi, wo); 
-    float temp = 1.0f + g * g - 2.0f * g * cos_theta;
-    if (temp > Epsilon) 
-        return INV_4PI * (1.0f - g * g) / (temp * std::sqrt(temp));
-    
-    return INV_4PI;
+    const double cosine = std::clamp(glm::dot(-glm::normalize(Vector3d(wi)),
+                                            glm::normalize(Vector3d(wo))), -1.0, 1.0);
+    const double gd = g;
+    // Stable at highly forward/backward scattering. Replacing a narrow peak
+    // with isotropic density breaks agreement with the inversion sampler.
+    const double temp = (1.0 - std::abs(gd)) * (1.0 - std::abs(gd)) +
+                        2.0 * std::abs(gd) * (1.0 - (gd < 0.0 ? -cosine : cosine));
+    return float(INV_4PI * (1.0 - gd * gd) / (temp * std::sqrt(temp)));
 }
 
 float HenyeyGreensteinPhase::Pdf(const Vector3f &wi, const Vector3f &wo) const {

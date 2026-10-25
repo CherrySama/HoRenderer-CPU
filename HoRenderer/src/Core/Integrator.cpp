@@ -62,6 +62,58 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
     float last_pdf = 0.0f;
     Vector3f last_scatter_position = r.origin();
     int current_medium_id = initial_medium_id;
+    auto current_medium = world.GetMedium(current_medium_id);
+    int transport_channel = -1;
+    Vector3f current_ior = current_medium ? current_medium->RefractiveIndex() : Vector3f(1.0f);
+    bool known_ior = bool(current_medium);
+    if (current_ior.x != current_ior.y || current_ior.y != current_ior.z) {
+        transport_channel = std::min(int(sampler.random_float() * 3), 2);
+        path_throughput = Vector3f(0);
+        path_throughput[transport_channel] = 3;
+    }
+    struct InteriorState {
+        const Hittable* owner;
+        int exterior_id;
+        std::shared_ptr<Medium> exterior;
+        Vector3f exterior_ior;
+    };
+    std::vector<InteriorState> interiors;
+    auto TransmittedMedium = [&](const Hit_Payload& hit) {
+        if (!hit.mat || !hit.mat->OwnsInteriorMedium())
+            return world.GetMedium(world.UpdateMediumId(current_ray, hit, current_medium_id));
+        if (hit.front_face)
+            return hit.interior_medium_id >= 0 ? world.GetMedium(hit.interior_medium_id) : hit.mat->InteriorMedium(hit.uv);
+        for (auto i = interiors.rbegin(); i != interiors.rend(); ++i)
+            if (i->owner == hit.hit_object) return i->exterior;
+        return world.GetMedium(hit.exterior_medium_id);
+    };
+    auto CrossBoundary = [&](const Hit_Payload& hit) {
+        auto next = TransmittedMedium(hit);
+        if (hit.mat && hit.mat->OwnsInteriorMedium()) {
+            if (hit.front_face) {
+                if (!known_ior) current_ior = Vector3f(hit.mat->ExteriorIOR());
+                known_ior = true;
+                interiors.push_back({hit.hit_object, current_medium_id, current_medium, current_ior});
+                current_medium_id = hit.interior_medium_id;
+                current_ior = hit.interior_medium_id >= 0 && next
+                    ? next->RefractiveIndex() : hit.mat->InteriorIOR(hit.uv);
+            } else {
+                current_medium_id = hit.exterior_medium_id;
+                current_ior = Vector3f(hit.mat->ExteriorIOR());
+                for (size_t i = interiors.size(); i > 0; --i) if (interiors[i-1].owner == hit.hit_object) {
+                    current_medium_id = interiors[i-1].exterior_id;
+                    current_ior = interiors[i-1].exterior_ior;
+                    interiors.erase(interiors.begin() + i-1, interiors.end());
+                    break;
+                }
+            }
+        } else {
+            current_medium_id = world.UpdateMediumId(current_ray, hit, current_medium_id);
+            current_ior = next ? next->RefractiveIndex() : Vector3f(1.0f);
+            known_ior = true;
+        }
+        current_medium = std::move(next);
+    };
 
     auto HitLight = [](const Hit_Payload& hit) -> bool {
         return hit.mat && hit.mat->IsEmit();
@@ -74,9 +126,29 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
     for (int bounce = 0; bounce < max_depth; bounce++) {
         Hit_Payload surface_hit;
         bool hit_surface = world.isHit(current_ray, Vector2f(Epsilon, Infinity), surface_hit);
+        surface_hit.scene_transport = true;
+        surface_hit.transport_channel = transport_channel;
+        if (hit_surface && surface_hit.mat) {
+            if (surface_hit.mat->OwnsInteriorMedium() && surface_hit.front_face && surface_hit.interior_medium_id >= 0) {
+                if (const auto explicit_interior=world.GetMedium(surface_hit.interior_medium_id))
+                    surface_hit.interior_ior=explicit_interior->RefractiveIndex();
+            }
+            if (known_ior) {
+                Vector3f exterior_ior = current_ior;
+                if (!surface_hit.front_face && surface_hit.mat->OwnsInteriorMedium()) {
+                    surface_hit.interior_ior = current_ior;
+                    const auto exterior = world.GetMedium(surface_hit.exterior_medium_id);
+                    exterior_ior = exterior ? exterior->RefractiveIndex() : Vector3f(surface_hit.mat->ExteriorIOR());
+                    for (auto i = interiors.rbegin(); i != interiors.rend(); ++i)
+                        if (i->owner == surface_hit.hit_object) { exterior_ior = i->exterior_ior; break; }
+                }
+                const int channel = transport_channel >= 0 ? transport_channel : 1;
+                if (auto material = surface_hit.mat->InMedium(exterior_ior[channel])) surface_hit.mat = std::move(material);
+            }
+        }
         float t_surface = hit_surface ? surface_hit.t : Infinity;
 
-        auto medium = world.GetMedium(current_medium_id);
+        auto medium = current_medium;
 
         MediumSample medium_sample;
         if (medium) {
@@ -110,7 +182,7 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
             if (light_pdf > Epsilon) {
                 // A volume interaction has no surface normal to offset along.
                 Ray shadow_ray(scatter_pos, glm::normalize(light_direction));
-                Vector3f shadow_transmittance = CalculateShadowTransmittance(shadow_ray, world, sampler, current_medium_id, sampled_light_shape);
+                Vector3f shadow_transmittance = CalculateShadowTransmittance(shadow_ray, world, sampler, current_medium_id, sampled_light_shape, current_medium);
                 
                 auto phase_func = medium->GetPhaseFunction();
                 float phase_value = phase_func->Evaluate(-current_ray.direction(), light_direction);
@@ -155,9 +227,11 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
                         mis_weight = PowerHeuristic(last_pdf, light_pdf, 2);
                 }
                 total_radiance += path_throughput * mis_weight * emission;
-                break;
-            } else if (HitMediumBoundary(surface_hit) && !surface_hit.mat) {
-                current_medium_id = world.UpdateMediumId(current_ray, surface_hit, current_medium_id);
+                // Emission and scattering coexist. A purely emissive surface
+                // naturally ends the path by returning an empty BSDF sample.
+            }
+            if (HitMediumBoundary(surface_hit) && !surface_hit.mat) {
+                CrossBoundary(surface_hit);
                 current_ray = Ray::SpawnRay(surface_hit.p,
                                             current_ray.direction(),
                                             surface_hit.geometric_normal);
@@ -165,42 +239,69 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
                 continue;
             } else {
                 // NEE
-                Vector3f direct_lighting = EstimateDirectLighting(current_ray, surface_hit, world, sampler, current_medium_id);
+                Vector3f direct_lighting = EstimateDirectLighting(current_ray, surface_hit, world, sampler, current_medium_id,
+                                                                 current_medium, TransmittedMedium(surface_hit));
                 total_radiance += path_throughput * direct_lighting;
 
                 // BSDF
-                 Vector3f scatter_direction;
-                float bsdf_pdf;
-                Vector3f brdf = surface_hit.mat->Sample(current_ray, surface_hit, scatter_direction, bsdf_pdf, sampler);
-                
-                if (bsdf_pdf > Epsilon) {
-                    const Vector3f view_direction = -glm::normalize(current_ray.direction());
-                    if (!surface_hit.mat->IsScatteringDirectionValid(surface_hit,
-                                                                     view_direction,
-                                                                     scatter_direction)) {
-                        break;
-                    }
-                    bool is_transmission = (glm::dot(scatter_direction, surface_hit.geometric_normal) *
-                                          glm::dot(-current_ray.direction(), surface_hit.geometric_normal)) < 0;
-                    
-                    if (is_transmission) {
-                        float cos_theta = std::abs(glm::dot(surface_hit.normal, scatter_direction));
-                        path_throughput *= brdf * cos_theta / bsdf_pdf;
-                        current_medium_id = world.UpdateMediumId(current_ray, surface_hit, current_medium_id);
-                    } else {
-                        float cos_theta = glm::dot(surface_hit.normal, scatter_direction);
-                        path_throughput *= brdf * cos_theta / bsdf_pdf;
-                    }
-
-                    current_ray = Ray::SpawnRay(surface_hit.p,
-                                                scatter_direction,
-                                                surface_hit.geometric_normal);
-                    last_pdf = bsdf_pdf;
-                    last_scatter_position = surface_hit.p;
-                    last_event_was_delta = surface_hit.mat->IsDelta(surface_hit);
+                const BSDFSample bsdf_sample = surface_hit.mat->Sample(current_ray, surface_hit, sampler);
+                if (bsdf_sample.event == BSDFEvent::Null) {
+                    if (bsdf_sample.pdf <= 0.0f) break;
+                    path_throughput *= bsdf_sample.value / bsdf_sample.pdf;
+                    current_ray = Ray::SpawnRay(surface_hit.p, bsdf_sample.direction, surface_hit.geometric_normal);
+                    // Preserve the preceding scattering vertex/PDF for MIS,
+                    // as with a material-free boundary, but do not change media.
+                    --bounce;
+                    continue;
+                }
+                if (bsdf_sample.event == BSDFEvent::Nonlocal) {
+                    if (!(bsdf_sample.pdf > 0.0f)) break;
+                    path_throughput *= bsdf_sample.value / bsdf_sample.pdf;
+                    current_ray = Ray::SpawnRay(bsdf_sample.position, bsdf_sample.direction,
+                                                bsdf_sample.geometric_normal);
+                    if (bsdf_sample.medium_transition) CrossBoundary(surface_hit);
+                    if (bsdf_sample.transport_channel >= 0) transport_channel = bsdf_sample.transport_channel;
+                    last_scatter_position = bsdf_sample.position;
+                    last_pdf = 0.0f;
+                    // Entry-point NEE cannot generate this nonlocal path. There
+                    // is no competing technique at the sampled BSSRDF exit.
+                    last_event_was_delta = true;
                     never_scattered = false;
                 } else {
-                    break;
+                    const Vector3f scatter_direction = bsdf_sample.direction;
+                    const float bsdf_pdf = bsdf_sample.pdf;
+                    const Vector3f brdf = bsdf_sample.value;
+
+                    if (bsdf_pdf > Epsilon) {
+                        const Vector3f view_direction = -glm::normalize(current_ray.direction());
+                        if (!surface_hit.mat->IsScatteringDirectionValid(surface_hit,
+                                                                         view_direction,
+                                                                         scatter_direction)) {
+                            break;
+                        }
+                        bool is_transmission = (glm::dot(scatter_direction, surface_hit.geometric_normal) *
+                                              glm::dot(-current_ray.direction(), surface_hit.geometric_normal)) < 0;
+
+                        if (is_transmission) {
+                            float cos_theta = std::abs(glm::dot(surface_hit.mat->GetSurfaceNormal(surface_hit), scatter_direction));
+                            path_throughput *= brdf * cos_theta / bsdf_pdf;
+                            if (!surface_hit.mat->IsThinWalled())
+                                CrossBoundary(surface_hit);
+                        } else {
+                            float cos_theta = std::max(0.0f, glm::dot(surface_hit.mat->GetSurfaceNormal(surface_hit), scatter_direction));
+                            path_throughput *= brdf * cos_theta / bsdf_pdf;
+                        }
+
+                        current_ray = Ray::SpawnRay(surface_hit.p,
+                                                    scatter_direction,
+                                                    surface_hit.geometric_normal);
+                        last_pdf = bsdf_pdf;
+                        last_scatter_position = surface_hit.p;
+                        last_event_was_delta = bsdf_sample.delta;
+                        never_scattered = false;
+                    } else {
+                        break;
+                    }
                 }
             }
         } else {
@@ -242,7 +343,8 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
     return total_radiance;
 }
 
-Vector3f Integrator::EstimateDirectLighting(const Ray &r_in, const Hit_Payload &rec, const Scene &world, Sampler &sampler, int current_medium_id)
+Vector3f Integrator::EstimateDirectLighting(const Ray &r_in, const Hit_Payload &rec, const Scene &world, Sampler &sampler, int current_medium_id,
+                                          std::shared_ptr<Medium> current_medium, std::shared_ptr<Medium> transmitted_medium)
 {
     Vector3f direct_lighting(0.0f); 
     Vector3f V = -glm::normalize(r_in.direction());
@@ -261,10 +363,11 @@ Vector3f Integrator::EstimateDirectLighting(const Ray &r_in, const Hit_Payload &
                                      glm::dot(V, rec.geometric_normal) < 0;
         Ray shadow_ray = Ray::SpawnRay(rec.p, light_direction, rec.geometric_normal);
 
-        int shadow_medium_id = is_light_transmission
+        int shadow_medium_id = is_light_transmission && !rec.mat->IsThinWalled()
             ? world.UpdateMediumId(r_in, rec, current_medium_id)
             : current_medium_id;
-        Vector3f shadow_transmittance = CalculateShadowTransmittance(shadow_ray, world, sampler, shadow_medium_id, sampled_light_shape);
+        Vector3f shadow_transmittance = CalculateShadowTransmittance(shadow_ray, world, sampler, shadow_medium_id, sampled_light_shape,
+            is_light_transmission && !rec.mat->IsThinWalled() ? transmitted_medium : current_medium);
         
         if (glm::length(shadow_transmittance) > Epsilon) {
             float brdf_pdf;
@@ -273,10 +376,10 @@ Vector3f Integrator::EstimateDirectLighting(const Ray &r_in, const Hit_Payload &
                 float mis_weight = PowerHeuristic(light_pdf, brdf_pdf);
                 Vector3f light_contrib;
                 if (is_light_transmission) {
-                    float cos_theta = std::abs(glm::dot(rec.normal, light_direction));
+                    float cos_theta = std::abs(glm::dot(rec.mat->GetSurfaceNormal(rec), light_direction));
                     light_contrib = mis_weight * brdf * cos_theta * light_radiance * shadow_transmittance / light_pdf;
                 } else {
-                    float cos_theta = glm::dot(rec.normal, light_direction);
+                    float cos_theta = std::max(0.0f, glm::dot(rec.mat->GetSurfaceNormal(rec), light_direction));
                     light_contrib = mis_weight * brdf * cos_theta * light_radiance * shadow_transmittance / light_pdf;
                 }
 
@@ -313,11 +416,13 @@ Vector3f Integrator::CalculateShadowTransmittance(const Ray &shadow_ray,
                                                   const Scene &world,
                                                   Sampler& sampler,
                                                   int initial_medium_id,
-                                                  const Hittable* target_light_shape)
+                                                  const Hittable* target_light_shape,
+                                                  std::shared_ptr<Medium> initial_medium)
 {
     Vector3f transmittance(1.0f);
     Ray current_ray = shadow_ray;
     int medium_id = initial_medium_id;
+    auto medium = initial_medium ? initial_medium : world.GetMedium(medium_id);
 
     for (int bounce = 0; bounce < 32; bounce++) {
         Hit_Payload hit;
@@ -327,7 +432,6 @@ Vector3f Integrator::CalculateShadowTransmittance(const Ray &shadow_ray,
             return Vector3f(0.0f);
 
         // Calculate the current segment's transmittance.
-        auto medium = world.GetMedium(medium_id);
 
         if (medium) {
             transmittance *= medium->Transmittance(current_ray, hit_surface ? hit.t : Infinity, sampler);
@@ -343,17 +447,16 @@ Vector3f Integrator::CalculateShadowTransmittance(const Ray &shadow_ray,
         if (!hit.mat) {
             // There is no material. It might be an index-matching surface. Continue propagation.
             medium_id = world.UpdateMediumId(current_ray, hit, medium_id);
+            medium = world.GetMedium(medium_id);
             current_ray = Ray::SpawnRay(hit.p, current_ray.direction(), hit.geometric_normal);
             continue;
         }
-        if (hit.mat->IsEmit()) {
-            return hit.hit_object == target_light_shape
-                ? transmittance
-                : Vector3f(0.0f);
-        } else {
-            // When hitting an opaque surface, the light is blocked.
-            return Vector3f(0.0f);
-        }
+        if (hit.hit_object == target_light_shape && hit.mat->IsEmit()) return transmittance;
+        // Opacity describes a stochastic hole, not refractive transparency.
+        // Its expectation can be evaluated deterministically on a shadow ray.
+        transmittance *= 1.0f - hit.mat->Opacity(hit.uv);
+        if (glm::compMax(transmittance) <= 0.0f) return Vector3f(0.0f);
+        current_ray = Ray::SpawnRay(hit.p, current_ray.direction(), hit.geometric_normal);
     }
 
     return Vector3f(0.0f);

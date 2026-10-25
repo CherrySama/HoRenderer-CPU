@@ -67,19 +67,29 @@ Vector3f QuadAreaLight::Sample(const Ray &r_in, const Hit_Payload &rec, Vector3f
 
     Vector3f light_normal = glm::normalize(glm::cross(quad->get_u(), quad->get_v()));
     float cos_theta = glm::dot(-light_direction, light_normal);
+    const bool front_face = cos_theta > 0.0f;
+    if (quad->get_mat()->IsThinWalled()) cos_theta = std::abs(cos_theta);
     if (cos_theta <= 0.0f) {
         pdf = 0.0f;
         return Vector3f(0);
     }
 
     pdf = distance_sq / (area * cos_theta);
-    return quad->get_mat()->Emit(uv);
+    Hit_Payload light_hit{};
+    light_hit.p = light_point;
+    light_hit.uv = uv;
+    light_hit.normal = light_hit.geometric_normal = front_face ? light_normal : -light_normal;
+    light_hit.tangent = glm::normalize(quad->get_u());
+    light_hit.bitangent = glm::normalize(glm::cross(light_hit.normal, light_hit.tangent));
+    light_hit.front_face = front_face;
+    return quad->get_mat()->Emit(Ray(rec.p, light_direction), light_hit, uv.x, uv.y);
 }
 
 Vector3f QuadAreaLight::Evaluate(const Ray &r_in, const Hit_Payload &rec, float &pdf) const
 {
     Vector3f light_normal = glm::normalize(glm::cross(quad->get_u(), quad->get_v()));
     float cos_theta = glm::dot(-glm::normalize(r_in.direction()), light_normal);
+    if (quad->get_mat()->IsThinWalled()) cos_theta = std::abs(cos_theta);
     if (cos_theta <= 0.0f) {
         pdf = 0.0f;
         return Vector3f(0);
@@ -89,14 +99,14 @@ Vector3f QuadAreaLight::Evaluate(const Ray &r_in, const Hit_Payload &rec, float 
     float distance_sq = distance * distance;
     pdf = distance_sq / (area * cos_theta);
 
-    return quad->get_mat()->Emit(rec.uv);
+    return quad->get_mat()->Emit(r_in, rec, rec.uv.x, rec.uv.y);
 }
 
 float QuadAreaLight::GetPower() const
 {
     Vector3f emission = EstimateAverageEmission(*quad->get_mat());
     float luminance = 0.299f * emission.r + 0.587f * emission.g + 0.114f * emission.b; 
-    return area * luminance * PI;
+    return area * luminance * PI * (quad->get_mat()->IsThinWalled() ? 2.0f : 1.0f);
 }
 
 std::shared_ptr<Hittable> QuadAreaLight::GetShape() const
@@ -108,19 +118,16 @@ Vector3f SphereAreaLight::Sample(const Ray &r_in, const Hit_Payload &rec, Vector
 {
     Vector3f dir_to_center = center - rec.p;
     float dist_sq = glm::dot(dir_to_center, dir_to_center);
-    float inv_dist = 1.0f / std::sqrt(dist_sq);
-    dir_to_center *= inv_dist;
-    float distance = dist_sq * inv_dist;
-
-    float sin_theta_max = radius * inv_dist;
-
-    if (sin_theta_max >= 1.0f) {
+    // Handle interior observers before dividing by distance to the center.
+    if (dist_sq <= radius * radius) {
         Vector3f surface_point = SampleSphereSurface(sampler);
-        light_direction = glm::normalize(surface_point - rec.p);
         float dist = glm::length(surface_point - rec.p);
+        if (dist <= Epsilon) { pdf = 0.0f; return Vector3f(0.0f); }
+        light_direction = (surface_point - rec.p) / dist;
 
         Vector3f surface_normal = glm::normalize(surface_point - center);
         float cos_theta = glm::dot(-light_direction, surface_normal);
+        if (sphere->get_mat()->IsThinWalled()) cos_theta = std::abs(cos_theta);
         
         if (cos_theta <= 0.0f) {
             pdf = 0.0f;
@@ -130,10 +137,17 @@ Vector3f SphereAreaLight::Sample(const Ray &r_in, const Hit_Payload &rec, Vector
         pdf = 1.0f / area;
         pdf *= dist * dist / cos_theta;
         
-        Vector2f uv = sphere->getSphereUV(surface_point);  
-        return sphere->get_mat()->Emit(uv); 
+        Hit_Payload light_hit{};
+        const Ray light_ray(rec.p, light_direction);
+        if (!sphere->isHit(light_ray, Vector2f(Epsilon, Infinity), light_hit)) {
+            pdf = 0.0f; return Vector3f(0.0f);
+        }
+        return sphere->get_mat()->Emit(light_ray, light_hit, light_hit.uv.x, light_hit.uv.y);
     }
 
+    const float inv_dist = 1.0f / std::sqrt(dist_sq);
+    dir_to_center *= inv_dist;
+    const float sin_theta_max = radius * inv_dist;
     float cos_theta_max = std::sqrt(1.0f - sin_theta_max * sin_theta_max);
 
     Vector2f sample = sampler.get_2d_sample();
@@ -155,19 +169,18 @@ Vector3f SphereAreaLight::Sample(const Ray &r_in, const Hit_Payload &rec, Vector
     
     pdf = 1.0f / (2.0f * PI * (1.0f - cos_theta_max));
     
-    return sphere->get_mat()->Emit(light_hit.uv);
+    return sphere->get_mat()->Emit(light_ray, light_hit, light_hit.uv.x, light_hit.uv.y);
 }
 
 Vector3f SphereAreaLight::Evaluate(const Ray &r_in, const Hit_Payload &rec, float &pdf) const
 {
     Vector3f dir_to_center = center - r_in.origin();
     float dist_sq = glm::dot(dir_to_center, dir_to_center);
-    float sin_theta_max_sq = radius * radius / dist_sq;
-    
-    if (sin_theta_max_sq >= 1.0f) {
+    if (dist_sq <= radius * radius) {
         float distance = glm::length(rec.p - r_in.origin());
         Vector3f surface_normal = glm::normalize(rec.p - center);
         float cos_theta = glm::dot(-glm::normalize(r_in.direction()), surface_normal);
+        if (sphere->get_mat()->IsThinWalled()) cos_theta = std::abs(cos_theta);
         
         if (cos_theta <= 0.0f) {
             pdf = 0.0f;
@@ -175,20 +188,20 @@ Vector3f SphereAreaLight::Evaluate(const Ray &r_in, const Hit_Payload &rec, floa
         }
         
         pdf = distance * distance / (area * cos_theta);
-        return sphere->get_mat()->Emit(rec.uv);
+        return sphere->get_mat()->Emit(r_in, rec, rec.uv.x, rec.uv.y);
     }
 
-    float cos_theta_max = std::sqrt(1.0f - sin_theta_max_sq);
+    float cos_theta_max = std::sqrt(1.0f - radius * radius / dist_sq);
     pdf = 1.0f / (2.0f * PI * (1.0f - cos_theta_max));
     
-    return sphere->get_mat()->Emit(rec.uv);
+    return sphere->get_mat()->Emit(r_in, rec, rec.uv.x, rec.uv.y);
 }
 
 float SphereAreaLight::GetPower() const
 {
     Vector3f emission = EstimateAverageEmission(*sphere->get_mat());
     float luminance = 0.299f * emission.r + 0.587f * emission.g + 0.114f * emission.b;
-    return area * luminance * PI; 
+    return area * luminance * PI * (sphere->get_mat()->IsThinWalled() ? 2.0f : 1.0f);
 }
 
 std::shared_ptr<Hittable> SphereAreaLight::GetShape() const

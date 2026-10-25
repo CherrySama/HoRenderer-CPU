@@ -1,6 +1,6 @@
 # HoRenderer-CPU
 
-A physically based offline renderer with supports for path tracing, volume rendering, and multiple material types.
+A physically based offline renderer with supports for path tracing, volume rendering, and a unified OpenPBR material system.
 
 ## Main Features
 
@@ -14,11 +14,11 @@ Multi-Threaded Rendering
 
 🎨 **Material System**
 
-Diffuse  
-Conductor  
-Plastic  
-Emission  
-FrostedGlass
+OpenPBR 1.1.1 in linear RGB
+Diffuse, metal, dielectric transmission, coat, fuzz and emission
+Subsurface scattering, thin film and RGB dispersion
+Texture controls, base/coat normals and tangents
+Measured-metal eta/k conversion through `MetalOptics`
 
 🔺 **Geometry Support**
 
@@ -86,7 +86,7 @@ xmake f -m release
 # Compile
 xmake
 
-# Run the default Cornell Box scene
+# Run the default scene (selected in HoRenderer/src/main.cpp)
 xmake run HoRenderer
 ```
 

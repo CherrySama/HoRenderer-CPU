@@ -4,12 +4,35 @@
 #include "RendererScene.hpp"
 #include "Shape.hpp"
 #include "Material.hpp"
+#include "OpenPBR.hpp"
 #include "Filter.hpp"
 #include "Transform.hpp"
 #include "Light.hpp"
 #include "Medium.hpp"
 #include "VdbDensityField.hpp"
 #include "../Common/FileManager.hpp"
+
+namespace {
+
+std::shared_ptr<OpenPBR> DiffuseSurface(const Vector3f& color)
+{
+    OpenPBRParameters p;
+    p.base_color = color;
+    p.specular_weight = 0.0f;
+    return std::make_shared<OpenPBR>(p);
+}
+
+std::shared_ptr<OpenPBR> EmissiveSurface(const Vector3f& radiance)
+{
+    OpenPBRParameters p;
+    p.base_weight = 0.0f;
+    p.specular_weight = 0.0f;
+    p.emission_color = radiance;
+    p.emission_luminance = 1.0f;
+    return std::make_shared<OpenPBR>(p);
+}
+
+} // namespace
 
 namespace RendererScene
 {    
@@ -32,17 +55,22 @@ namespace RendererScene
         std::unique_ptr<Scene> scene = std::make_unique<Scene>();
 
         // material
-        auto groundMaterial = std::make_shared<Diffuse>(Vector3f(0.3f));
-        auto emitMaterial = std::make_shared<Emission>(Vector3f(6.0f));
+        OpenPBRParameters ground;
+        ground.base_color.value = Vector3f(0.18f);
+        ground.specular_roughness = 0.65f;
+        auto groundMaterial = std::make_shared<OpenPBR>(ground);
+        auto emitMaterial = EmissiveSurface(Vector3f(6.0f));
 
         // model and material bindings
         auto fm = FileManager::getInstance();
         fm->init();
         auto data = LoadOBJ(fm->getModelPath("mclaren/f1_2021_mclaren_mcl35m.obj"));
+        // This converted asset has Y-up positions but Z-up vertex normals.
+        // Apply the missing -90 degree X rotation to its normals only; this is
+        // an asset correction, not an OBJ convention or a loader heuristic.
+        for (auto& normal : data.normals)
+            normal = Vector3f(normal.x, normal.z, -normal.y);
         MeshMaterialBindings bindings;
-        const auto rough_paint = std::make_shared<SolidTexture>(Vector3f(0.22f));
-        const auto rough_rubber = std::make_shared<SolidTexture>(Vector3f(0.65f));
-        const auto specular = std::make_shared<SolidTexture>(Vector3f(1.0f));
         std::vector<bool> used(data.slots.size(), false);
         for (size_t slot : data.material_slots) used[slot] = true;
         for (size_t i = 0; i < data.slots.size(); ++i) {
@@ -56,19 +84,38 @@ namespace RendererScene
                 color = std::make_shared<ScaledTexture>(image, slot.diffuse_color);
             }
             // Authored choices for this example, NOT a conversion of Ns/Ks/d.
-            // mat6/mat7 reference tread/tyrewall textures in this particular asset.
-            if (slot.name == "mat6" || slot.name == "mat7" || slot.name == "mat4")
-                bindings.overrides[slot.name] = std::make_shared<Diffuse>(color, rough_rubber);
-            else
-                bindings.overrides[slot.name] = std::make_shared<Plastic>(color, specular,
-                    rough_paint, rough_paint, 1.49f, 1.0f);
+            // Slots are texture atlases, not a complete segmentation into physical
+            // substances. Keep their decals/color maps; do not infer metalness
+            // from pixel brightness or pretend the atlas is a roughness map.
+            OpenPBRParameters surface;
+            surface.base_color = {Vector3f(1.0f), color};
+            if (slot.name == "mat6" || slot.name == "mat7") {
+                surface.specular_roughness = 0.6f;
+                surface.base_diffuse_roughness = 0.55f;
+            } else if (slot.name == "mat5") {
+                // Steering-wheel atlas mixes grips, buttons and display details.
+                surface.specular_roughness = 0.4f;
+                surface.base_diffuse_roughness = 0.35f;
+            } else if (slot.name == "mat4") {
+                // Black wheel rims: an opaque finish, not bare black metal.
+                surface.specular_roughness = 0.3f;
+                surface.coat_weight = 1.0f;
+                surface.coat_roughness = 0.2f;
+                surface.coat_ior = 1.5f;
+            } else {
+                surface.specular_roughness = 0.25f;
+                surface.coat_weight = 1.0f;
+                surface.coat_roughness = 0.12f;
+                surface.coat_ior = 1.5f;
+            }
+            bindings.overrides[slot.name] = std::make_shared<OpenPBR>(surface);
         }
         scene->Add(std::make_shared<Mesh>(std::move(data), bindings));
 
         // ground
-        scene->Add(std::make_shared<Quad>(Vector3f(-20.0f, -0.57f, -20.0f),
-                                          Vector3f(0.0f, 0.0f, 40.0f),
-                                          Vector3f(40.0f, 0.0f, 0.0f),
+        scene->Add(std::make_shared<Quad>(Vector3f(-100.0f, -0.565f, -100.0f),
+                                          Vector3f(0.0f, 0.0f, 200.0f),
+                                          Vector3f(200.0f, 0.0f, 0.0f),
                                           Transform(),
                                           groundMaterial));
 
@@ -79,6 +126,10 @@ namespace RendererScene
                                           Transform(),
                                           emitMaterial);
         scene->AddLights(std::make_shared<QuadAreaLight>(key));
+        // Side reflections reveal the clearcoat and dark components that a
+        // single overhead softbox leaves facing a black environment.
+        scene->AddEnvLight(std::make_shared<InfiniteAreaLight>(
+            std::make_shared<HDRTexture>(fm->getEnvBGPath("studio.hdr")), 0.7f));
 
         scene->BuildBVH();
         scene->BuildLightTable();
@@ -106,35 +157,17 @@ namespace RendererScene
         std::unique_ptr<Sampler> sampler = std::make_unique<Sampler>(FilterType::GAUSSIAN);
         std::unique_ptr<Scene> scene = std::make_unique<Scene>();
 
-        auto emitMaterial = std::make_shared<Emission>(Vector3f(50.0f, 50.0f, 50.0f));
-        auto redMaterial = std::make_shared<Diffuse>(Vector3f(0.65f, 0.05f, 0.05f));
-        auto whiteMaterial =  std::make_shared<Diffuse>(Vector3f(0.73f, 0.73f, 0.73f));
-        auto greenMaterial = std::make_shared<Diffuse>(Vector3f(0.12f, 0.45f, 0.15f));
-        auto goldMaterial = std::make_shared<Conductor>(Vector3f(1.0f, 0.86f, 0.57f),
-                                                                            0.001f,
-                                                                            0.001f,
-                                                                            Vector3f(0.47f, 0.37f, 1.5f),
-                                                                            Vector3f(2.13f, 2.23f, 1.69f));
-        auto plasticMaterial = std::make_shared<Plastic>(Vector3f(0.2f, 0.2f, 0.8f),
-                                                         Vector3f(0.9f, 0.9f, 0.9f),
-                                                         0.15f,
-                                                         0.15f,
-                                                         1.49f,
-                                                         1.0f);
-        auto blueFrostedGlassMaterial = std::make_shared<Dielectric>(Vector3f(0.30f, 0.55f, 0.95f),
-                                                                       0.03f,
-                                                                       0.03f,
-                                                                       1.5f,
-                                                                       1.0f);
-        auto clearFrostedGlassMaterial = std::make_shared<Dielectric>(Vector3f(0.98f, 0.98f, 0.99f),
-                                                                      0.03f,
-                                                                      0.03f,
-                                                                      1.5f,
-                                                                      1.0f);
-        auto goldSilkMaterial = std::make_shared<Fabric>(Vector3f(0.9f, 0.7f, 0.2f), 
-                                                         0.12f,                      
-                                                         0.2f,
-                                                         0.9f);
+        auto emitMaterial = EmissiveSurface(Vector3f(50.0f, 50.0f, 50.0f));
+        auto redMaterial = DiffuseSurface(Vector3f(0.65f, 0.05f, 0.05f));
+        auto whiteMaterial = DiffuseSurface(Vector3f(0.73f, 0.73f, 0.73f));
+        auto greenMaterial = DiffuseSurface(Vector3f(0.12f, 0.45f, 0.15f));
+        OpenPBRParameters glass;
+        glass.transmission_weight = 1.0f;
+        glass.specular_roughness = 0.03f;
+        glass.specular_ior = 1.5f;
+        // Color comes from the explicitly bound liquid medium, not an extra
+        // surface tint applied each time the dragon boundary is crossed.
+        auto clearFrostedGlassMaterial = std::make_shared<OpenPBR>(glass);
 
         scene->Add(std::make_shared<Quad>(Vector3f(555.0f, 0.0f, 0.0f),
                                           Vector3f(0.0f, 555.0f, 0.0f),
@@ -199,7 +232,8 @@ namespace RendererScene
 
         auto blueLiquidMedium = std::make_shared<HomogeneousMedium>(Vector3f(0.0f, 0.0f, 0.0f),
                                                                     Vector3f(0.024f, 0.008f, 0.0006f),
-                                                                    std::make_shared<IsotropicPhase>());
+                                                                    std::make_shared<IsotropicPhase>(),
+                                                                    Vector3f(1.5f));
         scene->AddMedium(blueLiquidMedium);
 
         scene->BuildBVH();
@@ -228,8 +262,8 @@ namespace RendererScene
 
         // A distant luminous backdrop gives a flat blue-purple background.
         // It is still physical geometry: indirect paths may receive its light.
-        auto smokeBackdrop = std::make_shared<Emission>(Vector3f(0.052f, 0.031f, 0.31f));
-        auto emitMaterial = std::make_shared<Emission>(Vector3f(8.0f, 7.6f, 7.2f));
+        auto smokeBackdrop = EmissiveSurface(Vector3f(0.052f, 0.031f, 0.31f));
+        auto emitMaterial = EmissiveSurface(Vector3f(8.0f, 7.6f, 7.2f));
 
         scene->Add(std::make_shared<Quad>(Vector3f(-1500.0f, -1500.0f, 1800.0f),
                                           Vector3f(0.0f, 3500.0f, 0.0f),
@@ -244,7 +278,7 @@ namespace RendererScene
         scene->AddLights(std::make_shared<QuadAreaLight>(key_quad));
         auto fill_quad = std::make_shared<Quad>(Vector3f(-100, 0, -100),
                                                 Vector3f(250, 0, 0), Vector3f(0, 300, 0), Transform(),
-                                                std::make_shared<Emission>(Vector3f(0.9f, 0.95f, 1.05f)));
+                                                EmissiveSurface(Vector3f(0.9f, 0.95f, 1.05f)));
         scene->AddLights(std::make_shared<QuadAreaLight>(fill_quad));
 
         auto fm = FileManager::getInstance();
@@ -310,24 +344,17 @@ namespace RendererScene
         std::unique_ptr<Scene> scene = std::make_unique<Scene>();
 
         // material
-        auto whiteMaterial = std::make_shared<Diffuse>(Vector3f(0.73f, 0.73f, 0.73f));
+        auto whiteMaterial = DiffuseSurface(Vector3f(0.73f, 0.73f, 0.73f));
 
-        auto plasticMaterial = std::make_shared<Plastic>(Vector3f(0.2f, 0.2f, 0.8f),
-                                                         Vector3f(0.9f, 0.9f, 0.9f),
-                                                         0.15f,
-                                                         0.15f,
-                                                         1.49f,
-                                                         1.0f);
-        auto goldFabricMaterial = std::make_shared<Fabric>(Vector3f(0.9f, 0.7f, 0.2f),
-                                                           0.12f,
-                                                           0.2f,
-                                                           0.9f);
-        auto frostedGlassMaterial = std::make_shared<Dielectric>(Vector3f(0.95f, 0.95f, 0.98f),
-                                                                   0.05f,
-                                                                   0.05f,
-                                                                   1.3f,
-                                                                   1.0f);
-        auto emitMaterial = std::make_shared<Emission>(Vector3f(15.0f, 12.0f, 8.0f), 1.0f);
+        OpenPBRParameters glass;
+        glass.transmission_weight = 1.0f;
+        glass.specular_roughness = 0.05f;
+        glass.specular_ior = 1.3f;
+        glass.transmission_color = Vector3f(0.95f, 0.95f, 0.98f);
+        // This color specifies normal attenuation over 100 scene units. Previously it
+        // was multiplied per interface, independent of the dragon's thickness.
+        glass.transmission_depth = 100.0f;
+        auto frostedGlassMaterial = std::make_shared<OpenPBR>(glass);
 
         // Env Light
         auto fm = FileManager::getInstance();
@@ -336,13 +363,6 @@ namespace RendererScene
         auto env_light = std::make_shared<InfiniteAreaLight>(hdr_texture, 1.0f);
         scene->AddEnvLight(env_light);
 
-        // direct light
-        // auto light = std::make_shared<QuadAreaLight>(std::make_shared<Quad>(Vector3f(-100.0f, 0.0f, 0.0f),
-        //                                                                     Vector3f(0.0f, 100.0f, 0.0f),
-        //                                                                     Vector3f(0.0f, 0.0f, 100.0f),
-        //                                                                     Transform::Rotate(Vector3f(0.0f, 25.0f, 0.0f)),
-        //                                                                     emitMaterial));
-        // scene->AddLights(light);
         // ground & wall
         scene->Add(std::make_shared<Quad>(Vector3f(555.0f, 0.0f, 0.0f),
                                           Vector3f(0.0f, 555.0f, 0.0f),

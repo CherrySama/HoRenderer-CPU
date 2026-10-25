@@ -18,6 +18,7 @@ struct MediumSample {
 class Medium {
 public:
     virtual ~Medium() = default;
+    virtual Vector3f RefractiveIndex() const { return Vector3f(1.0f); }
     
     virtual Vector3f GetSigmaA(const Vector3f& p) const = 0;
     virtual Vector3f GetSigmaS(const Vector3f& p) const = 0;
@@ -35,8 +36,9 @@ public:
 
 class HomogeneousMedium : public Medium {
 public:
-    HomogeneousMedium(const Vector3f &sigma_s, const Vector3f &sigma_a, std::shared_ptr<PhaseFunction> phase)
-        : sigma_s(sigma_s), sigma_a(sigma_a), phase_function(phase) {
+    HomogeneousMedium(const Vector3f &sigma_s, const Vector3f &sigma_a, std::shared_ptr<PhaseFunction> phase,
+                      const Vector3f& refractive_index = Vector3f(1.0f))
+        : sigma_s(sigma_s), sigma_a(sigma_a), phase_function(phase), refractive_index(refractive_index) {
         sigma_t = sigma_s + sigma_a;
     }
 
@@ -46,6 +48,7 @@ public:
     virtual std::shared_ptr<PhaseFunction> GetPhaseFunction() const override;
     
     virtual bool IsHomogeneous() const override;
+    Vector3f RefractiveIndex() const override { return refractive_index; }
     virtual MediumSample Sample(const Ray& ray, float max_t, Sampler& sampler) const override;
     virtual Vector3f Transmittance(const Ray& ray, float max_t, Sampler& sampler) const override;
 
@@ -54,6 +57,7 @@ private:
     Vector3f sigma_a; // Absorption coefficient
     Vector3f sigma_t; // Extinction coefficient -> sigma_s + sigma_a
     std::shared_ptr<PhaseFunction> phase_function;
+    Vector3f refractive_index;
 };
 
 class HeterogeneousMedium : public Medium {

@@ -9,7 +9,8 @@ enum class TextureType {
     SOLIDCOLOR,
     IMAGE,
     HDR,
-    SCALED
+    SCALED,
+    DERIVED
 };
 
 class Texture {
@@ -46,7 +47,9 @@ private:
 
 class ImageTexture : public Texture {
 public:
-    ImageTexture(const std::string &filepath);
+    enum class Encoding { SRGB, Linear };
+    // Color maps default to sRGB. Roughness, metallic and normal maps are Linear.
+    ImageTexture(const std::string &filepath, Encoding encoding = Encoding::SRGB);
     Vector3f GetColor(float u, float v) const override;
     bool IsLoaded() const { return load_success; }
 
@@ -54,6 +57,7 @@ private:
     int width, height, channels;
     std::unique_ptr<unsigned char[]> image_data;
     bool load_success;
+    Encoding encoding;
 
     bool LoadImage(const std::string &filepath);
 };

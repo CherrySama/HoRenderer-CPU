@@ -10,7 +10,8 @@ Vector3f SolidTexture::GetColor(float u, float v) const
     return color;
 }
 
-ImageTexture::ImageTexture(const std::string &filepath) : Texture(TextureType::IMAGE), width(0), height(0), channels(0), load_success(false)
+ImageTexture::ImageTexture(const std::string &filepath, Encoding encoding)
+    : Texture(TextureType::IMAGE), width(0), height(0), channels(0), load_success(false), encoding(encoding)
 {
     load_success = LoadImage(filepath);
     if (!load_success) {
@@ -25,12 +26,6 @@ bool ImageTexture::LoadImage(const std::string &filepath)
     if (!data) {
         std::cerr << "STB failed to load image: " << filepath << std::endl;
         std::cerr << "STB error: " << stbi_failure_reason() << std::endl;
-        return false;
-    }
-    
-    if (channels < 3) {
-        std::cerr << "Image must have at least 3 channels (RGB), found: " << channels << std::endl;
-        stbi_image_free(data);
         return false;
     }
     
@@ -64,11 +59,13 @@ Vector3f ImageTexture::GetColor(float u, float v) const
     int pixel_index = j * width * channels + i * channels;
     
     float r = image_data[pixel_index] / 255.0f;
-    float g = image_data[pixel_index + 1] / 255.0f;
-    float b = image_data[pixel_index + 2] / 255.0f;
+    // One/two-channel files carry gray / gray+alpha. Replicate gray into RGB;
+    // alpha is deliberately not interpreted as a color or a scalar control.
+    float g = channels < 3 ? r : image_data[pixel_index + 1] / 255.0f;
+    float b = channels < 3 ? r : image_data[pixel_index + 2] / 255.0f;
 
     Vector3f srgb_color(r, g, b);
-    return SRGBToLinear(srgb_color);
+    return encoding == Encoding::SRGB ? SRGBToLinear(srgb_color) : srgb_color;
 }
 
 HDRTexture::HDRTexture(const std::string &filepath) : Texture(TextureType::HDR), width(0), height(0), channels(0), load_success(false)

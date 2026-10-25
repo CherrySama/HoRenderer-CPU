@@ -39,7 +39,6 @@ public:
 
     Vector3f SampleCosineHemisphere(const Vector3f &normal) const;
     Vector3f SampleUniformHemisphere(const Vector3f &normal) const;
-    Vector3f GGXNVDSample(const Vector3f& normal, const Vector3f& view, float alpha_u, float alpha_v) const;
     
     void SetCurrentSample(int sample_index);
     void SetPixel(int x, int y);

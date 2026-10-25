@@ -22,6 +22,12 @@ public:
     const Hittable* hit_object = nullptr;
     int interior_medium_id = -1;  // Internal medium ID, -1 means vacuum
     int exterior_medium_id = -1;  // External medium ID, -1 means vacuum
+    // Integrator context. Standalone BSDF callers retain object-local transport.
+    bool scene_transport = false;
+    int transport_channel = -1; // -1: RGB; otherwise one retained dispersive channel.
+    // Absolute d-line IOR of the owning interior. The integrator supplies this
+    // on exits so a UV-varying entry IOR remains frozen for the whole segment.
+    Vector3f interior_ior = Vector3f(0.0f);
 
 public:
     void set_face_normal(const Ray &r, const Vector3f &outward_normal);

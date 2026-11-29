@@ -2,6 +2,7 @@
     Created by Yinghao He on 2025-05-15
 */
 #include "Renderer.hpp"
+#include "ProgressiveImage.hpp"
 
 
 Renderer::Renderer(std::unique_ptr<Camera> cam, std::unique_ptr<Integrator> it, std::unique_ptr<Sampler> sam, std::unique_ptr<Scene> sc)
@@ -102,33 +103,6 @@ bool Renderer::PipelineConfiguration(FileManager *fm)
 		return false;
 	}
     fm->init();
-    // pass1: Mix current frame and history frames
-	pass1.width = width;
-	pass1.height = height;
-    if (!pass1.ShaderConfig(fm->getShaderPath("VertexShader.vert").c_str(),
-                            fm->getShaderPath("MixFrameShader.frag").c_str())) {
-        return false;
-    }
-    pass1.colorAttachments.push_back(CreateTextureRGB32F(width, height));
-    if (pass1.colorAttachments.back() == 0 || !pass1.BindData()) {
-        return false;
-    }
-    // pass2: Save history frames 
-    pass2.width = width;
-    pass2.height = height;
-    if (!pass2.ShaderConfig(fm->getShaderPath("VertexShader.vert").c_str(),
-                            fm->getShaderPath("LastFrameShader.frag").c_str())) {
-        return false;
-    }
-    lastFrame = CreateTextureRGB32F(width, height);
-    if (lastFrame == 0) {
-        return false;
-    }
-    pass2.colorAttachments.push_back(lastFrame);
-    if (!pass2.BindData()) {
-        return false;
-    }
-    // pass3: Finally output to the screen
     // On macOS Retina displays, the default framebuffer can be larger than
     // the logical window size used by the renderer's image buffers.
     glfwGetFramebufferSize(window, &pass3.width, &pass3.height);
@@ -143,6 +117,7 @@ bool Renderer::PipelineConfiguration(FileManager *fm)
 }
 
 void Renderer::Run() {
+    ProgressiveImage image(width, height, integrator->GetNumThreads());
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
         if (glfwWindowShouldClose(window)) {
@@ -153,26 +128,15 @@ void Renderer::Run() {
 
         integrator->RenderImage(*camera, *scene, *sampler, frameCounter);
 
-        glBindTexture(GL_TEXTURE_2D, nowFrame);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_FLOAT, integrator->GetFloatPixels());
-        pass1.m_shader.Use();
-        pass1.m_shader.SetUnInt("frameCounter", frameCounter++);
-
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, nowFrame);
-        pass1.m_shader.SetInt("nowFrame", 0);
-        
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, lastFrame);
-        pass1.m_shader.SetInt("lastFrame", 1);
-        
-        pass1.Draw({});  
-        
-        pass2.Draw(pass1.colorAttachments);
-
+        image.AddSample(integrator->GetFloatPixels());
+        frameCounter = image.SampleCount();
+        if (image.DisplayUpdated()) {
+            glBindTexture(GL_TEXTURE_2D, nowFrame);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_FLOAT, image.DisplayPixels());
+        }
         glfwGetFramebufferSize(window, &pass3.width, &pass3.height);
-        pass3.Draw(pass2.colorAttachments);
-        
+        pass3.Draw({nowFrame});
+
         glfwSwapBuffers(window);
 
         auto frame_end = std::chrono::steady_clock::now();
@@ -186,21 +150,10 @@ void Renderer::Run() {
 
 void Renderer::CleanupOpenGLResources()
 {
-    if (!pass1.colorAttachments.empty()) {
-        glDeleteTextures(static_cast<GLsizei>(pass1.colorAttachments.size()), pass1.colorAttachments.data());
-        pass1.colorAttachments.clear();
-    }
-    if (lastFrame != 0) {
-        glDeleteTextures(1, &lastFrame);
-        lastFrame = 0;
-    }
     if (nowFrame != 0) {
         glDeleteTextures(1, &nowFrame);
         nowFrame = 0;
     }
-    pass2.colorAttachments.clear();
-    pass1.Clean();
-    pass2.Clean();
     pass3.Clean();
 }
 

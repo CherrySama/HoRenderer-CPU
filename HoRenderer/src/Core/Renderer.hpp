@@ -20,8 +20,7 @@ public:
 	void Run();
 
 public:
-    RenderPass pass1, pass2, pass3;
-    GLuint lastFrame = 0;
+    RenderPass pass3;
     GLuint nowFrame = 0;
     float dt = 0.0f;
     float fps = 0.0f;

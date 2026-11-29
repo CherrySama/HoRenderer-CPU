@@ -73,12 +73,12 @@ Spectrum Sampling ❎
 
 ## Quick Start
 
-Make sure that you have installed Xmake before running the project.
+Install Xmake first. On macOS also install `brew install libomp open-image-denoise`. On other platforms Xmake builds Open Image Denoise with the CPU device and RT filter weights (Git LFS required). The renderer periodically denoises a separate linear HDR display image; sampling continues against unfiltered radiance.
 
 ```
 # Clone the repository
 git clone https://github.com/yourusername/HoRenderer-CPU.git
-cd HoRenderer-CPU
+cd HoRenderer-CPU/HoRenderer
 
 # Configure Project
 xmake f -m release

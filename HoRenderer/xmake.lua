@@ -2,6 +2,9 @@ add_rules("mode.debug", "mode.release")
 
 add_requires("glfw", "glad", "glm", "embree", "nlohmann_json", "tinyobjloader")
 add_requires("openvdb v13.0.0", {configs = {print = false}})
+if not is_plat("macosx") then
+    add_requires("openimagedenoise v2.5.0", {alias = "oidn", configs = {cpu = true, filter_rt = true, shared = true}})
+end
 add_rules("plugin.compile_commands.autoupdate", {outputdir = "../.vscode"})
 set_languages("c++23") 
 
@@ -23,6 +26,15 @@ target("HoRenderer")
     end)
 
     add_packages("glfw", "glad", "glm", "embree", "nlohmann_json", "tinyobjloader", "openvdb")
+    if is_plat("macosx") then
+        local oidn = os.getenv("OIDN_ROOT") or (is_arch("arm64") and "/opt/homebrew" or "/usr/local") .. "/opt/open-image-denoise"
+        add_includedirs(path.join(oidn, "include"))
+        add_linkdirs(path.join(oidn, "lib"))
+        add_rpathdirs(path.join(oidn, "lib"))
+        add_links("OpenImageDenoise")
+    else
+        add_packages("oidn")
+    end
 
     on_load(function (target)
         if target:is_plat("macosx") then

@@ -48,7 +48,6 @@ class AliasTable2D;
 class Camera;
 class Sampler;
 class ProgressTracker;
-class Denoiser;
 
 class Sphere;
 class Quad;

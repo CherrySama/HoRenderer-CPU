@@ -56,6 +56,7 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
 
     Vector3f total_radiance(0.0f);
     Vector3f path_throughput(1.0f);
+    double roulette_eta_scale = 1.0;
     Ray current_ray = r;
     bool never_scattered = true;
     bool last_event_was_delta = false;
@@ -285,8 +286,20 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
                         if (is_transmission) {
                             float cos_theta = std::abs(glm::dot(surface_hit.mat->GetSurfaceNormal(surface_hit), scatter_direction));
                             path_throughput *= brdf * cos_theta / bsdf_pdf;
-                            if (!surface_hit.mat->IsThinWalled())
+                            if (!surface_hit.mat->IsThinWalled()) {
+                                const int channel = transport_channel >= 0 ? transport_channel : 1;
+                                const bool dielectric = surface_hit.mat->OwnsInteriorMedium();
+                                const double incident_ior = known_ior || !dielectric ? current_ior[channel] :
+                                    (surface_hit.front_face ? surface_hit.mat->ExteriorIOR() :
+                                     surface_hit.mat->InteriorIOR(surface_hit.uv)[channel]);
                                 CrossBoundary(surface_hit);
+                                if (dielectric) {
+                                    // Ignore reversible radiance scaling when deciding whether to stop.
+                                    // Keep absorption in the survival estimate and in path throughput.
+                                    const double eta = current_ior[channel] / incident_ior;
+                                    roulette_eta_scale *= eta * eta;
+                                }
+                            }
                         } else {
                             float cos_theta = std::max(0.0f, glm::dot(surface_hit.mat->GetSurfaceNormal(surface_hit), scatter_direction));
                             path_throughput *= brdf * cos_theta / bsdf_pdf;
@@ -328,7 +341,8 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
             // In nearly conservative smoke, a fixed 0.95 cap repeatedly
             // amplifies rare long paths. Let volume paths survive with their
             // actual throughput; max_depth still bounds every path.
-            float survival_prob = std::min(medium_sample.scattered ? 1.0f : 0.95f, max_component);
+            float survival_prob = std::min(medium_sample.scattered ? 1.0 : 0.95,
+                                           max_component * roulette_eta_scale);
 
             if (survival_prob <= Epsilon || !std::isfinite(survival_prob)) {
                 break;

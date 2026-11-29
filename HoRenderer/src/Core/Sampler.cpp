@@ -11,6 +11,28 @@ uint64_t MixBits64(uint64_t value)
     value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
     return value ^ (value >> 31);
 }
+
+uint32_t ReverseBits32(uint32_t value)
+{
+    value = (value >> 16) | (value << 16);
+    value = ((value & 0xff00ff00u) >> 8) | ((value & 0x00ff00ffu) << 8);
+    value = ((value & 0xf0f0f0f0u) >> 4) | ((value & 0x0f0f0f0fu) << 4);
+    value = ((value & 0xccccccccu) >> 2) | ((value & 0x33333333u) << 2);
+    return ((value & 0xaaaaaaaau) >> 1) | ((value & 0x55555555u) << 1);
+}
+
+// Laine-Karras fast Owen scrambling, as used by PBRT. Reversing the bits
+// makes this a prefix-preserving permutation, retaining Sobol stratification.
+uint32_t OwenScramble(uint32_t value, uint32_t seed)
+{
+    value = ReverseBits32(value);
+    value ^= value * 0x3d20adeau;
+    value += seed;
+    value *= (seed >> 16) | 1u;
+    value ^= value * 0x05526c56u;
+    value ^= value * 0x53a22864u;
+    return ReverseBits32(value);
+}
 }
 
 float Sampler::random_float() const
@@ -50,29 +72,21 @@ Vector2f Sampler::get_2d_sample() const
         };
         return Vector2f(uniform(draw), uniform(draw + 1));
     }
-    uint32_t pixel_hash = hash_pixel(pixel_x, pixel_y);
-    int pixel_dimension_offset = (pixel_hash % 512) * 2;
-
-    int dim1 = (pixel_dimension_offset + dimension_pair_index * 2) % SobolMatricesDim;
-    int dim2 = (pixel_dimension_offset + dimension_pair_index * 2 + 1) % SobolMatricesDim;
-
-    uint64_t sample_offset = pixel_hash == 0 ? 7 : pixel_hash % 8;
-    // Sobol index zero is the all-zero point in every dimension. Starting a
-    // pixel there makes every decision in its first path choose the same
-    // boundary value, including BSDF directions and Russian roulette.
-    if (sample_offset == 0) {
-        sample_offset = 1;
-    }
-    uint64_t effective_sample_index = sample_index + sample_offset;
-    uint32_t sobol_value1 = SobolSample(effective_sample_index, dim1);
-    uint32_t sobol_value2 = SobolSample(effective_sample_index, dim2);
-
-    float u = std::min(static_cast<float>(sobol_value1) * 0x1p-32f, 0.99999994f);
-    float v = std::min(static_cast<float>(sobol_value2) * 0x1p-32f, 0.99999994f);
-
-    dimension_pair_index++;
-
-    return Vector2f(u, v);
+    const uint64_t pixel = (uint64_t(uint32_t(pixel_x)) << 32) | uint32_t(pixel_y);
+    const uint64_t pixel_seed = MixBits64(pixel + UINT64_C(0x9e3779b97f4a7c15));
+    const uint64_t draw = 2 * uint64_t(dimension_pair_index++);
+    auto scrambled_sobol = [&](uint64_t dimension) {
+        // Use the best Sobol dimensions first and keep sample indices aligned.
+        // The full dimension (including the table-wrap block) seeds the scramble,
+        // so long paths do not repeat the same draws after 1024 dimensions.
+        const uint32_t seed = uint32_t(MixBits64(
+            pixel_seed + dimension * UINT64_C(0xd1b54a32d192ed03)));
+        const uint32_t value = OwenScramble(
+            SobolSample(sample_index, int(dimension % SobolMatricesDim)), seed);
+        // Truncate to exactly representable floats; rounding can cross strata.
+        return float(value >> 8) * 0x1p-24f;
+    };
+    return Vector2f(scrambled_sobol(draw), scrambled_sobol(draw + 1));
 }
 
 Vector3f Sampler::random_unit_vector() const

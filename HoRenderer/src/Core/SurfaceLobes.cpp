@@ -687,7 +687,11 @@ float CompensatedDielectric::SingleProbability(const Vector3f& v) const
 {
     if (IsDelta())
         return 1.0f;
-    return glm::clamp(1.0f - distribution.InterfaceLoss(v, inside), 0.05f, 0.95f);
+    // The multiple-scattering term is proportional to this directional loss.
+    // Polished glass can have zero loss; in that case only single scattering
+    // contributes. Keep a small cosine proposal when the fitted loss is positive.
+    const float loss = distribution.InterfaceLoss(v, inside);
+    return loss > 0.0f ? glm::clamp(1.0f - loss, 0.05f, 0.999f) : 1.0f;
 }
 
 float CompensatedDielectric::TransmissionProbability() const

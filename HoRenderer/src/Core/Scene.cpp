@@ -312,13 +312,8 @@ Vector3f Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &light_re
         }
     }
 
-    if (environment_light) {
-        float env_pdf = 0.0f;
-        Vector3f env_radiance = environment_light->Evaluate(light_ray, light_rec, env_pdf);
-        pdf = env_pdf * category_probabilities.environment;
-        return env_radiance;
-    }
-    
+    // A ray ending on geometry can only compete with a sampler for that emitter.
+    // Environment sampling competes on escape, handled by EvaluateEnvLight.
     return radiance;
 }
 

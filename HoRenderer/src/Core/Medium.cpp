@@ -44,6 +44,13 @@ MediumSample HomogeneousMedium::Sample(const Ray& ray, float max_t, Sampler& sam
         return sample;
     }
 
+    if (sigma_s == Vector3f(0.0f)) {
+        sample.t = max_t;
+        sample.position = ray.at(max_t);
+        sample.weight = Transmittance(ray, max_t, sampler);
+        return sample;
+    }
+
     const int channel = std::min(static_cast<int>(sampler.random_float() * 3.0f), 2);
     const float sampled_sigma_t = sigma_t[channel];
     const float sampled_t = sampled_sigma_t > 0.0f

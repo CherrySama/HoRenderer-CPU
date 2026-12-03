@@ -155,8 +155,9 @@ void Renderer::Run() {
         auto frame_end = std::chrono::steady_clock::now();
         dt = std::chrono::duration<float>(frame_end - frame_start).count();
         fps = dt > 0.0f ? 1.0f / dt : 0.0f;
-        std::cout << "\r";
-        std::cout << std::fixed << std::setprecision(2) << "FPS : " << fps << "    FrameCounter: " << frameCounter << "    Application average: " << 1000.0f * dt << " ms/frame";
+        std::cout << '\r' << std::fixed << std::setprecision(2)
+                  << "Samples: " << frameCounter << " spp    Last sample: " << 1000.0f * dt
+                  << " ms    Rate: " << fps << " spp/s    " << std::flush;
     }
 	std::cout << std::endl;
 }

@@ -128,7 +128,7 @@ void Renderer::Run() {
 
         integrator->RenderImage(*camera, *scene, *sampler, frameCounter);
 
-        image.AddSample(integrator->GetFloatPixels());
+        image.AddSample(integrator->GetFloatPixels(), integrator->GetAlbedoPixels(), integrator->GetNormalPixels());
         frameCounter = image.SampleCount();
         if (image.DisplayUpdated()) {
             glBindTexture(GL_TEXTURE_2D, nowFrame);

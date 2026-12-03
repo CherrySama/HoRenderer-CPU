@@ -153,6 +153,7 @@ public:
     std::shared_ptr<Material> InMedium(float exterior_ior) const override;
     bool IsThinWalled() const override { return parameters.geometry_thin_walled; }
     float Opacity(const Vector2f& uv) const override;
+    MaterialAov Aov(const Hit_Payload& hit) const override;
     bool IsEmit() const override { return parameters.emission_luminance.value > 0.0f; }
     Vector3f Emit(const Ray&, const Hit_Payload&, float u, float v) const override;
     Vector3f Emit(const Vector2f& uv) const override;

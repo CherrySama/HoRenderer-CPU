@@ -776,6 +776,48 @@ float OpenPBR::Opacity(const Vector2f& uv) const
     return glm::clamp(parameters.geometry_opacity.Evaluate(uv), 0.0f, 1.0f);
 }
 
+MaterialAov OpenPBR::Aov(const Hit_Payload& hit) const
+{
+    // Guide features for the denoiser only; a cheap, view-independent
+    // approximation of the layered closure, not an energy-exact albedo.
+    const auto& p = parameters;
+    const Vector2f uv = hit.uv;
+    auto unit = [](float x) { return glm::clamp(x, 0.0f, 1.0f); };
+    auto color = [](const Vector3f& c) { return glm::clamp(c, Vector3f(0.0f), Vector3f(1.0f)); };
+
+    const float metal = unit(p.base_metalness.Evaluate(uv));
+    const float transmission = unit(p.transmission_weight.Evaluate(uv));
+    const float subsurface = unit(p.subsurface_weight.Evaluate(uv));
+    const float coat = unit(p.coat_weight.Evaluate(uv));
+    const float fuzz = unit(p.fuzz_weight.Evaluate(uv));
+    const float roughness = unit(p.specular_roughness.Evaluate(uv));
+    const Vector3f base = color(p.base_color.Evaluate(uv));
+
+    const Vector3f metal_color = color(base * p.specular_color.Evaluate(uv));
+    const Vector3f transmission_color = color(p.transmission_color.Evaluate(uv));
+    const Vector3f diffuse_color =
+        glm::mix(color(unit(p.base_weight.Evaluate(uv)) * base), color(p.subsurface_color.Evaluate(uv)), subsurface);
+    const Vector3f dielectric = glm::mix(diffuse_color, transmission_color, transmission);
+    const Vector3f coat_tint = glm::mix(Vector3f(1.0f), color(p.coat_color.Evaluate(uv)), coat);
+
+    MaterialAov aov;
+    aov.albedo = glm::mix(glm::mix(dielectric, metal_color, metal) * coat_tint, color(p.fuzz_color.Evaluate(uv)), fuzz);
+    if (IsEmit() && glm::compMax(aov.albedo) < 1e-3f) {
+        const Vector3f emission = glm::max(Vector3f(0.0f), p.emission_color.Evaluate(uv));
+        aov.albedo = glm::compMax(emission) > 0.0f ? emission / glm::compMax(emission) : Vector3f(1.0f);
+    }
+
+    // Smooth mirrors and dielectrics: guide with what is seen through them.
+    // GGX alpha = roughness^2, so 0.1 corresponds to alpha = 0.01.
+    const float specular_fraction = metal + (1.0f - metal) * transmission;
+    if (roughness <= 0.1f && specular_fraction >= 0.5f && fuzz < 0.5f) {
+        aov.specular = true;
+        aov.tint = color((metal * metal_color + (1.0f - metal) * transmission * transmission_color) /
+                         specular_fraction * coat_tint);
+    }
+    return aov;
+}
+
 Vector3f OpenPBR::Emit(const Vector2f& uv) const
 {
     // Unattenuated emission also provides a conservative light-selection proxy.

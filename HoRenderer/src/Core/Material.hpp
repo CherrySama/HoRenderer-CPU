@@ -24,6 +24,17 @@ struct ShadingFrame {
 
 enum class BSDFEvent { Surface, Null, Nonlocal };
 
+// Denoiser guide features (not used for light transport).
+// albedo: approximate hemispherical reflectance color in [0,1].
+// specular: the surface is (nearly) a perfect mirror/dielectric, so the guide
+// should follow the specular path to the next non-specular hit; tint is the
+// color applied to features seen through that bounce.
+struct MaterialAov {
+    Vector3f albedo = Vector3f(1.0f);
+    Vector3f tint = Vector3f(1.0f);
+    bool specular = false;
+};
+
 struct BSDFSample {
     Vector3f direction = Vector3f(0.0f);
     // Throughput multiplier is value * abs(dot(surface_normal, direction)) / pdf,
@@ -65,6 +76,8 @@ public:
     virtual float ExteriorIOR() const { return 1.0f; }
     // Optional immutable material variant for the actual surrounding medium.
     virtual std::shared_ptr<Material> InMedium(float exterior_ior) const { return nullptr; }
+    // Albedo/specular classification for denoiser auxiliary buffers.
+    virtual MaterialAov Aov(const Hit_Payload&) const { return {}; }
     // The integrator's cosine measure must use the same normal as the BSDF.
     Vector3f GetSurfaceNormal(const Hit_Payload &rec) const;
     static Vector3f MappedNormal(const Hit_Payload& rec, const Texture* map);

@@ -28,11 +28,23 @@ void Integrator::RenderImage(Camera &cam, Scene &world, Sampler &sampler, int sa
                 thread_sampler.SetPixel(i, j);
                 Vector2f offset = thread_sampler.sample_square();
                 Ray r = cam.GenerateRay(i, j, thread_sampler, offset);
-                Vector3f pixel_color = VolumeIntegrator(r, max_bounce, world, thread_sampler, cam.GetMediumId());
+                PixelAov aov;
+                Vector3f pixel_color = VolumeIntegrator(r, max_bounce, world, thread_sampler, cam.GetMediumId(), &aov);
 
                 write_radiance(i, j, pixel_color);
+                write_aov(i, j, aov);
             }
         }
+    }
+}
+
+void Integrator::write_aov(int u, int v, const PixelAov &aov)
+{
+    const int offset = (v * width + u) * 3;
+    for (int c = 0; c < 3; ++c) {
+        const float a = aov.albedo[c], n = aov.normal[c];
+        albedo_pixels[offset + c] = std::isfinite(a) ? glm::clamp(a, 0.0f, 1.0f) : 0.0f;
+        normal_pixels[offset + c] = std::isfinite(n) ? glm::clamp(n, -1.0f, 1.0f) : 0.0f;
     }
 }
 
@@ -49,10 +61,15 @@ void Integrator::write_radiance(int u, int v, const Vector3f &radiance)
     float_pixels[offset + 3] = 1.0f;
 }
 
-Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &world, Sampler &sampler, int initial_medium_id)
+Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &world, Sampler &sampler, int initial_medium_id,
+                                      PixelAov *aov)
 {
     if (max_depth <= 0)
         return Vector3f(0.0f);
+
+    // Guide-feature state. It only reads path events; it never draws samples.
+    bool aov_pending = aov != nullptr;
+    Vector3f aov_tint(1.0f);
 
     Vector3f total_radiance(0.0f);
     Vector3f path_throughput(1.0f);
@@ -166,6 +183,14 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
                 break;
             }
             never_scattered = false;
+
+            if (aov_pending) {
+                const Vector3f sigma_t = medium->GetSigmaT(scatter_pos);
+                const Vector3f sigma_s = medium->GetSigmaS(scatter_pos);
+                aov->albedo = aov_tint * glm::clamp(sigma_s / glm::max(sigma_t, Vector3f(1e-8f)), Vector3f(0.0f), Vector3f(1.0f));
+                aov->normal = -glm::normalize(current_ray.direction());
+                aov_pending = false;
+            }
             
             // NEE
             Hit_Payload temp_hit;
@@ -214,6 +239,10 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
             }
         } else if (hit_surface) {
             path_throughput *= medium_sample.weight;
+            // Behind a smooth dielectric, the guide carries the interior absorption
+            // (e.g. the colored glass body) so the denoiser can see the object.
+            if (aov_pending && medium && !never_scattered)
+                aov_tint *= glm::clamp(medium_sample.weight, Vector3f(0.0f), Vector3f(1.0f));
             if (HitLight(surface_hit)) {
                 float mis_weight = 1.0f;
                 Vector3f emission = surface_hit.mat->Emit(current_ray, surface_hit, surface_hit.uv.x, surface_hit.uv.y);
@@ -239,6 +268,15 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
                 bounce--; 
                 continue;
             } else {
+                MaterialAov surface_aov;
+                if (aov_pending) {
+                    // Store this hit as a fallback; a specular surface may be replaced
+                    // by the next non-specular hit seen through it.
+                    surface_aov = surface_hit.mat->Aov(surface_hit);
+                    aov->albedo = aov_tint * surface_aov.albedo;
+                    aov->normal = surface_hit.mat->GetSurfaceNormal(surface_hit);
+                }
+
                 // NEE
                 Vector3f direct_lighting = EstimateDirectLighting(current_ray, surface_hit, world, sampler, current_medium_id,
                                                                  current_medium, TransmittedMedium(surface_hit));
@@ -246,6 +284,10 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
 
                 // BSDF
                 const BSDFSample bsdf_sample = surface_hit.mat->Sample(current_ray, surface_hit, sampler);
+                if (aov_pending && bsdf_sample.event != BSDFEvent::Null) {
+                    if (surface_aov.specular) aov_tint *= surface_aov.tint;
+                    else aov_pending = false;
+                }
                 if (bsdf_sample.event == BSDFEvent::Null) {
                     if (bsdf_sample.pdf <= 0.0f) break;
                     path_throughput *= bsdf_sample.value / bsdf_sample.pdf;
@@ -333,6 +375,12 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
             
             Vector3f background = world.SampleEnvLight(current_ray);
             total_radiance += path_throughput * mis_weight * background;
+            if (aov_pending) {
+                // Keep a specular fallback normal; a primary miss has none.
+                aov->albedo = aov_tint * glm::clamp(background, Vector3f(0.0f), Vector3f(1.0f));
+                if (never_scattered) aov->normal = Vector3f(0.0f);
+                aov_pending = false;
+            }
             break;
         }
 

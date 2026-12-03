@@ -19,14 +19,8 @@ struct PixelAov {
 class Integrator{
 public:
     Integrator(int width, int height, int threads = 16, int bounce = 10) :
-        width(width), height(height),
-        float_pixels(std::make_unique<float[]>(width * height * 4)),
-        albedo_pixels(std::make_unique<float[]>(width * height * 3)),
-        normal_pixels(std::make_unique<float[]>(width * height * 3)),
         num_threads(threads), max_bounce(bounce) {
-        std::fill(float_pixels.get(), float_pixels.get() + width * height * 4, 0.0f);
-        std::fill(albedo_pixels.get(), albedo_pixels.get() + width * height * 3, 0.0f);
-        std::fill(normal_pixels.get(), normal_pixels.get() + width * height * 3, 0.0f);
+        Resize(width, height);
     }
     ~Integrator();
 
@@ -44,6 +38,8 @@ public:
 
     void SetNumThreads(int threads);
     int GetNumThreads() const;
+    // Reallocate the per-pixel buffers for a new image size.
+    void Resize(int new_width, int new_height);
 
     const float* GetFloatPixels() const;
     const float* GetAlbedoPixels() const { return albedo_pixels.get(); }

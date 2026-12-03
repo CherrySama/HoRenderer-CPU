@@ -534,6 +534,17 @@ int Integrator::GetNumThreads() const
     return num_threads;
 }
 
+void Integrator::Resize(int new_width, int new_height)
+{
+    width = new_width;
+    height = new_height;
+    const size_t pixels = size_t(width) * height;
+    // Value-initialized (zeroed) buffers.
+    float_pixels = std::make_unique<float[]>(pixels * 4);
+    albedo_pixels = std::make_unique<float[]>(pixels * 3);
+    normal_pixels = std::make_unique<float[]>(pixels * 3);
+}
+
 const float *Integrator::GetFloatPixels() const 
 {
     return float_pixels.get();    

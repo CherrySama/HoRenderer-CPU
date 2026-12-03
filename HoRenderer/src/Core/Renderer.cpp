@@ -22,6 +22,19 @@ Renderer::Renderer(std::unique_ptr<Camera> cam, std::unique_ptr<Integrator> it, 
         throw std::runtime_error("Failed to initialize the renderer window");
     }
 
+    // The scene resolution is the window size in screen points. On HiDPI
+    // (Retina) displays the framebuffer has more physical pixels; render at
+    // that resolution so each image pixel maps 1:1 instead of being stretched.
+    int framebuffer_width = 0;
+    glfwGetFramebufferSize(window, &framebuffer_width, nullptr);
+    if (framebuffer_width > width) {
+        camera->SetResolution(framebuffer_width);
+        width = camera->image_width;
+        height = camera->image_height;
+        integrator->Resize(width, height);
+        std::cout << "HiDPI display: rendering at " << width << "x" << height << " pixels" << std::endl;
+    }
+
     FileManager* fm = FileManager::getInstance();
     bool pipeline_ready = PipelineConfiguration(fm);
     FileManager::DestroyInstance();

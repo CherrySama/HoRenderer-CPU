@@ -7,6 +7,7 @@
 
 void Camera::Create(const CameraParams &params)
 {
+    this->params = params;
     aspect_ratio = params.aspect_ratio;
     vfov = params.vfov;
     image_width = params.image_width;
@@ -45,6 +46,13 @@ void Camera::Create(const CameraParams &params)
         defocus_disk_u = u * defocus_radius;
         defocus_disk_v = v * defocus_radius;
     }
+}
+
+void Camera::SetResolution(int width)
+{
+    CameraParams resized = params;
+    resized.image_width = std::max(1, width);
+    Create(resized);
 }
 
 void Camera::MoveTo(Vector3f pos)

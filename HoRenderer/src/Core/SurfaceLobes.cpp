@@ -1,5 +1,5 @@
 /*
-    Created by Yinghao He on 2025-06-22
+    Created by Yinghao He on 2026-10-25
 */
 // EON and LTC fuzz adapted from MaterialX (Apache-2.0); see
 // third_party/MaterialX-NOTICE.md. GGX quadrature and sampling are local code.

@@ -1,3 +1,6 @@
+/*
+    Created by Yinghao He on 2026-09-10
+*/
 #include "VdbDensityField.hpp"
 
 #include <openvdb/openvdb.h>

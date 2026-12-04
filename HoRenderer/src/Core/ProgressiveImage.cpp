@@ -1,3 +1,6 @@
+/*
+    Created by Yinghao He on 2026-11-29
+*/
 #include "ProgressiveImage.hpp"
 #include <stdexcept>
 #include <string>

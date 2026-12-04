@@ -1,5 +1,5 @@
 /*
-    Created by Yinghao He on 2025-06-22
+    Created by Yinghao He on 2026-10-25
 */
 // CIE 1931 2-degree observer and D65 from pbrt-v4 (Apache-2.0).
 // See third_party/PBRT-NOTICE.md. Converted to linear-sRGB response per

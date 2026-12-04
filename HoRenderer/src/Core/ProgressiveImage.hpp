@@ -1,3 +1,6 @@
+/*
+    Created by Yinghao He on 2026-11-29
+*/
 #pragma once
 
 #include <OpenImageDenoise/oidn.hpp>

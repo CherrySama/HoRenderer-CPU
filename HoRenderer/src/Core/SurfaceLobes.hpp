@@ -105,6 +105,8 @@ public:
                       std::shared_ptr<const ThinFilm::Fresnel> film = nullptr);
     GGXReflection At(float roughness) const&;
     GGXReflection At(float roughness) const&& = delete;
+    // Non-null for constant-roughness tables; callers can borrow directly without copying.
+    const GGXReflection* Constant() const { return slices.size() == 1 ? &slices.front() : nullptr; }
 
 private:
     static constexpr int RoughnessBins = 64;

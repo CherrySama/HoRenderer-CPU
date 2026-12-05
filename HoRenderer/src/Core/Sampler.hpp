@@ -55,6 +55,8 @@ private:
     mutable int last_sample = -1;
     mutable int last_pixel_x = -1;
     mutable int last_pixel_y = -1;
+    mutable uint64_t cached_pixel_seed = 0;
+    mutable uint64_t cached_independent_seed = 0;
 };
 
 // Sobol Sampling core function

@@ -142,6 +142,9 @@ void Scene::Clean()
     media.clear();
     environment_light.reset();
     lightTable = AliasTable1D();
+    light_power.clear();
+    light_shapes.clear();
+    environment_power = 0.0f;
 }
 
 void Scene::Add(std::shared_ptr<Hittable> object)

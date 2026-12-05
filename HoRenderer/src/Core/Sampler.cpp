@@ -57,30 +57,28 @@ Vector2f Sampler::get_2d_sample() const
         last_sample = current_sample;
         last_pixel_x = pixel_x;
         last_pixel_y = pixel_y;
+        const uint64_t pixel = (uint64_t(uint32_t(pixel_x)) << 32) | uint32_t(pixel_y);
+        cached_pixel_seed = MixBits64(pixel + UINT64_C(0x9e3779b97f4a7c15));
+        cached_independent_seed = cached_pixel_seed ^
+                                  MixBits64(static_cast<uint64_t>(current_sample) + UINT64_C(0xd1b54a32d192ed03));
     }
 
-    uint64_t sample_index = static_cast<uint64_t>(current_sample);
+    const uint64_t sample_index = static_cast<uint64_t>(current_sample);
+    const uint64_t draw = 2 * uint64_t(dimension_pair_index++);
     if (sequence == SamplingSequence::Independent) {
         // Counter-based per-path draws: no shared RNG state and no dimension
         // wraparound during variable-length null-collision tracking.
-        const uint64_t pixel = (uint64_t(uint32_t(pixel_x)) << 32) | uint32_t(pixel_y);
-        const uint64_t seed = MixBits64(pixel + UINT64_C(0x9e3779b97f4a7c15)) ^
-                              MixBits64(sample_index + UINT64_C(0xd1b54a32d192ed03));
-        const uint64_t draw = 2 * uint64_t(dimension_pair_index++);
         auto uniform = [&](uint64_t index) {
-            return float(MixBits64(seed + index * UINT64_C(0x9e3779b97f4a7c15)) >> 40) * 0x1p-24f;
+            return float(MixBits64(cached_independent_seed + index * UINT64_C(0x9e3779b97f4a7c15)) >> 40) * 0x1p-24f;
         };
         return Vector2f(uniform(draw), uniform(draw + 1));
     }
-    const uint64_t pixel = (uint64_t(uint32_t(pixel_x)) << 32) | uint32_t(pixel_y);
-    const uint64_t pixel_seed = MixBits64(pixel + UINT64_C(0x9e3779b97f4a7c15));
-    const uint64_t draw = 2 * uint64_t(dimension_pair_index++);
     auto scrambled_sobol = [&](uint64_t dimension) {
         // Use the best Sobol dimensions first and keep sample indices aligned.
         // The full dimension (including the table-wrap block) seeds the scramble,
         // so long paths do not repeat the same draws after 1024 dimensions.
         const uint32_t seed = uint32_t(MixBits64(
-            pixel_seed + dimension * UINT64_C(0xd1b54a32d192ed03)));
+            cached_pixel_seed + dimension * UINT64_C(0xd1b54a32d192ed03)));
         const uint32_t value = OwenScramble(
             SobolSample(sample_index, int(dimension % SobolMatricesDim)), seed);
         // Truncate to exactly representable floats; rounding can cross strata.
@@ -152,9 +150,7 @@ void Sampler::SetCurrentSample(int sample_index)
     dimension_pair_index = 0;
     use_second_sample = false;
     cached_sample = 0.0f;
-    last_sample = current_sample;
-    last_pixel_x = pixel_x;
-    last_pixel_y = pixel_y;
+    last_sample = -1;
 }
 
 void Sampler::SetPixel(int x, int y)
@@ -167,7 +163,5 @@ void Sampler::SetPixel(int x, int y)
     dimension_pair_index = 0;
     use_second_sample = false;
     cached_sample = 0.0f;
-    last_sample = current_sample;
-    last_pixel_x = pixel_x;
-    last_pixel_y = pixel_y;
+    last_sample = -1;
 }

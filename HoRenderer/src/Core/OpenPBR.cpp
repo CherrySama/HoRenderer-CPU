@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <limits>
+#include <optional>
 
 namespace {
 // OpenPBR's Cauchy model. Wavelengths are in micrometers; nd is the
@@ -197,15 +198,33 @@ std::shared_ptr<const ThinFilm::Fresnel> BaseFilm(const OpenPBRParameters& p)
                                                1, p.base_weight.value * p.base_color.value, p.specular_color.value);
 }
 
-SurfaceLobes::GGXReflection ResolveBase(const OpenPBRParameters& p, const Vector2f& uv,
-                                        const SurfaceLobes::GGXRoughnessTable& table, float interior_nd = 0)
+// Borrows an immutable constant-roughness GGX lobe when possible, avoiding
+// per-hit construction/destruction of GGXReflection's internal tables.
+struct ResolvedLobe {
+    std::optional<SurfaceLobes::GGXReflection> owned;
+    const SurfaceLobes::GGXReflection* ptr = nullptr;
+    const SurfaceLobes::GGXReflection& Get() const { return *ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+};
+
+void ResolveBaseInto(ResolvedLobe& out, const OpenPBRParameters& p, const Vector2f& uv,
+                     const SurfaceLobes::GGXRoughnessTable& table, float interior_nd = 0)
 {
-    const float r = BaseRoughness(glm::clamp(p.specular_roughness.Evaluate(uv), 0.0f, 1.0f),
-                                  glm::clamp(p.coat_roughness.Evaluate(uv), 0.0f, 1.0f), p.coat_weight.value);
     const float eta = BaseIOR(p, uv, interior_nd);
     const bool overridden = interior_nd > 0 && std::abs(eta - BaseIOR(p, uv)) > 1e-6f * std::max(1.0f, eta);
-    if (!p.HasVaryingBaseOptics() && !overridden)
-        return table.At(r);
+    if (!p.HasVaryingBaseOptics() && !overridden) {
+        if (const auto* constant = table.Constant()) {
+            out.ptr = constant;
+            return;
+        }
+        const float r = BaseRoughness(glm::clamp(p.specular_roughness.Evaluate(uv), 0.0f, 1.0f),
+                                      glm::clamp(p.coat_roughness.Evaluate(uv), 0.0f, 1.0f), p.coat_weight.value);
+        out.owned.emplace(table.At(r));
+        out.ptr = &*out.owned;
+        return;
+    }
+    const float r = BaseRoughness(glm::clamp(p.specular_roughness.Evaluate(uv), 0.0f, 1.0f),
+                                  glm::clamp(p.coat_roughness.Evaluate(uv), 0.0f, 1.0f), p.coat_weight.value);
     std::shared_ptr<const ThinFilm::Fresnel> film;
     const float thickness = std::max(0.0f, p.thin_film_thickness.Evaluate(uv));
     if (p.thin_film_weight.value > 0 && thickness > 0) {
@@ -217,18 +236,27 @@ SurfaceLobes::GGXReflection ResolveBase(const OpenPBRParameters& p, const Vector
             glm::clamp(p.base_weight.Evaluate(uv), 0.0f, 1.0f) * Reflectance(p.base_color.Evaluate(uv)),
             Reflectance(p.specular_color.Evaluate(uv)));
     }
-    return SurfaceLobes::GGXReflection(r, glm::clamp(p.specular_roughness_anisotropy.Evaluate(uv), 0.0f, 1.0f), eta,
-                                       film, false);
+    out.owned.emplace(r, glm::clamp(p.specular_roughness_anisotropy.Evaluate(uv), 0.0f, 1.0f), eta, film, false);
+    out.ptr = &*out.owned;
 }
 
-SurfaceLobes::GGXReflection ResolveCoat(const OpenPBRParameters& p, const Vector2f& uv,
-                                        const SurfaceLobes::GGXRoughnessTable& table)
+void ResolveCoatInto(ResolvedLobe& out, const OpenPBRParameters& p, const Vector2f& uv,
+                     const SurfaceLobes::GGXRoughnessTable& table)
 {
+    if (!p.HasVaryingCoatOptics()) {
+        if (const auto* constant = table.Constant()) {
+            out.ptr = constant;
+            return;
+        }
+        const float r = glm::clamp(p.coat_roughness.Evaluate(uv), 0.0f, 1.0f);
+        out.owned.emplace(table.At(r));
+        out.ptr = &*out.owned;
+        return;
+    }
     const float r = glm::clamp(p.coat_roughness.Evaluate(uv), 0.0f, 1.0f);
-    if (!p.HasVaryingCoatOptics())
-        return table.At(r);
-    return SurfaceLobes::GGXReflection(r, glm::clamp(p.coat_roughness_anisotropy.Evaluate(uv), 0.0f, 1.0f),
-                                       p.CoatIOR(uv) / p.exterior_ior, nullptr, false);
+    out.owned.emplace(r, glm::clamp(p.coat_roughness_anisotropy.Evaluate(uv), 0.0f, 1.0f),
+                      p.CoatIOR(uv) / p.exterior_ior, nullptr, false);
+    out.ptr = &*out.owned;
 }
 
 glm::mat3 CoatTransform(const OpenPBRParameters& p, const Hit_Payload& hit, const ShadingFrame& base)
@@ -259,138 +287,185 @@ enum Lobe { DiffuseLobe, BaseSpecularLobe, CoatLobe, FuzzLobe, TransmissionLobe,
 struct ShadingPoint {
     const OpenPBRParameters& p;
     const SurfaceControls controls;
-    const SurfaceLobes::GGXReflection base;
-    const SurfaceLobes::GGXReflection coat;
-    Vector3f v, color, metal_f0, metal_comp, fuzz_color, coat_color, darkening;
+    ResolvedLobe base_lobe;
+    ResolvedLobe coat_lobe;
+    Vector3f v, color{0}, metal_f0{0}, metal_comp{1}, fuzz_color{0}, coat_color{1}, darkening{1};
     glm::mat3 to_coat;
     Vector3f coat_view;
-    glm::mat3 to_fuzz;
-    Vector3f fuzz_view;
-    SurfaceLobes::Fuzz fuzz;
-    SurfaceLobes::CompensatedDielectric glass;
-    SurfaceLobes::ThinDielectric sheet;
-    Vector3f transmission_tint;
-    Vector3f specular_tint, edge_coefficient;
-    float opaque_dielectric_weight, glass_weight;
-    float dielectric_comp, coat_comp, coat_e, fuzz_e;
-    Vector3f diffuse_weight, subsurface_weight, dielectric_factor;
-    Vector3f film_metal_comp;
-    Vector3f subsurface_color;
-    bool layered_glass;
-    float coat_reflection_weight;
+    glm::mat3 to_fuzz{1};
+    Vector3f fuzz_view{0};
+    std::optional<SurfaceLobes::Fuzz> fuzz;
+    std::optional<SurfaceLobes::CompensatedDielectric> glass;
+    std::optional<SurfaceLobes::ThinDielectric> sheet;
+    Vector3f transmission_tint{1};
+    Vector3f specular_tint{1}, edge_coefficient{0};
+    float opaque_dielectric_weight = 0.0f, glass_weight = 0.0f;
+    float dielectric_comp = 1.0f, coat_comp = 1.0f, coat_e = 0.0f, fuzz_e = 0.0f;
+    Vector3f diffuse_weight{0}, subsurface_weight{0}, dielectric_factor{1};
+    Vector3f film_metal_comp{1};
+    Vector3f subsurface_color{0};
+    bool has_coat = false, has_fuzz = false, has_metal = false, has_opaque = false, has_subsurface = false;
+    bool layered_glass = false;
+    float coat_reflection_weight = 0.0f;
     std::array<float, LobeCount> probability{};
+
+    const SurfaceLobes::GGXReflection& Base() const { return base_lobe.Get(); }
+    const SurfaceLobes::GGXReflection& Coat() const { return coat_lobe.Get(); }
 
     ShadingPoint(const OpenPBRParameters& p, const SurfaceLobes::GGXRoughnessTable& base_table,
                  const SurfaceLobes::GGXRoughnessTable& coat_table, const Vector3f& v, const Vector2f& uv,
                  bool front_face, const glm::mat3& to_coat = glm::mat3(1), float interior_nd = 0)
-        : p(p), controls(p, uv), base(ResolveBase(p, uv, base_table, interior_nd)),
-          coat(ResolveCoat(p, uv, coat_table)), v(v), to_coat(to_coat), coat_view(to_coat * v),
-          to_fuzz(FuzzTransform(to_coat, p.coat_weight.value)), fuzz_view(to_fuzz * v),
-          fuzz(fuzz_view, controls.fuzz_roughness),
-          glass(base, front_face ? double(BaseIOR(p, uv, interior_nd)) : 1.0 / double(BaseIOR(p, uv, interior_nd)),
-                !front_face),
-          sheet(base, BaseIOR(p, uv), Reflectance(p.transmission_color.Evaluate(uv)))
+        : p(p), controls(p, uv), v(v), to_coat(to_coat), coat_view(to_coat * v)
     {
         opaque_dielectric_weight = (1.0f - controls.metalness) * (1.0f - controls.transmission_weight);
         glass_weight = (1.0f - controls.metalness) * controls.transmission_weight;
-        layered_glass = (p.coat_weight.value > 0.0f || HasFilm(p) || p.transmission_dispersion_scale.value > 0) &&
-                        glass_weight > 0.0f;
+        has_coat = p.coat_weight.value > 0.0f;
+        has_fuzz = controls.fuzz_weight > 0.0f;
+        has_metal = controls.metalness > 0.0f;
+        has_opaque = opaque_dielectric_weight > 0.0f;
+        has_subsurface = has_opaque && controls.subsurface_weight > 0.0f;
+        layered_glass = (has_coat || HasFilm(p) || p.transmission_dispersion_scale.value > 0) && glass_weight > 0.0f;
         // The sampling-only coated-glass branch already includes coat reflection.
         coat_reflection_weight = p.coat_weight.value * (layered_glass ? 1.0f - glass_weight : 1.0f);
-        transmission_tint =
-            p.transmission_depth == 0.0f ? Reflectance(p.transmission_color.Evaluate(uv)) : Vector3f(1.0f);
-        color = Reflectance(p.base_color.Evaluate(uv));
-        subsurface_color = Reflectance(p.subsurface_color.Evaluate(uv));
-        metal_f0 = controls.base_weight * color;
-        specular_tint = Reflectance(p.specular_color.Evaluate(uv));
-        constexpr float edge_cosine = 1.0f / 7.0f;
-        const float edge_schlick = Pow5(1.0f - edge_cosine);
-        edge_coefficient = (metal_f0 + (Vector3f(1.0f) - metal_f0) * edge_schlick) * (Vector3f(1.0f) - specular_tint) /
-                           (edge_cosine * edge_schlick * (1.0f - edge_cosine));
-        // Dielectric specular tint affects reflection from outside only.
-        if (!front_face && !p.geometry_thin_walled)
-            specular_tint = Vector3f(1.0f);
-        fuzz_color = Reflectance(p.fuzz_color.Evaluate(uv));
-        coat_color = Reflectance(p.coat_color.Evaluate(uv));
-        const auto base_albedo = base.Albedo(v);
-        const auto coat_albedo = coat_view.z > 0 ? coat.Albedo(coat_view) : SurfaceLobes::GGXAlbedo{1, 0, 0};
-        const float missing = (1.0f - base_albedo.reflector) / std::max(base_albedo.reflector, 1e-6f);
-        // Turquin multiple-scattering approximation. Directional albedos use
-        // exactly the same Fresnel/Smith model as the single-scattering lobe.
-        dielectric_comp = 1.0f + base.AverageFresnel() * missing;
-        const float dielectric_e = glm::clamp(base_albedo.dielectric * dielectric_comp, 0.0f, 1.0f);
-        // 2*integral_0^1 c^2*(1-c)^6 dc = 1/126. Extreme artistic F82
-        // inputs can undershoot zero; clamp Fresnel and its mean to physical bounds.
-        const Vector3f metal_average =
-            Reflectance(metal_f0 + (Vector3f(1.0f) - metal_f0) / 21.0f - edge_coefficient / 126.0f);
-        metal_comp = Vector3f(1.0f) + metal_average * missing;
-        Vector3f metal_e =
-            glm::max(Vector3f(0.0f), metal_f0 * (base_albedo.reflector - base_albedo.grazing) +
-                                         Vector3f(base_albedo.grazing) - edge_coefficient * base.EdgeTintAlbedo(v)) *
-            metal_comp * std::min(controls.specular_weight, 1.0f);
-        dielectric_factor = Vector3f(dielectric_comp);
-        Vector3f dielectric_energy(dielectric_e);
-        if (base.HasFilm()) {
-            dielectric_factor = Vector3f(1) + base.FilmAverageFresnel() * missing;
-            dielectric_energy = glm::mix(dielectric_energy, Reflectance(base.FilmAlbedo(v) * dielectric_factor),
-                                         controls.thin_film_weight);
-            film_metal_comp = Vector3f(1) + base.FilmAverageFresnel(true) * missing;
-            metal_e =
-                glm::mix(metal_e, base.FilmAlbedo(v, true) * film_metal_comp * std::min(controls.specular_weight, 1.0f),
-                         controls.thin_film_weight);
+
+        ResolveBaseInto(base_lobe, p, uv, base_table, interior_nd);
+        const auto& base = Base();
+
+        if (has_coat)
+            ResolveCoatInto(coat_lobe, p, uv, coat_table);
+
+        if (has_fuzz) {
+            to_fuzz = FuzzTransform(to_coat, p.coat_weight.value);
+            fuzz_view = to_fuzz * v;
+            fuzz.emplace(fuzz_view, controls.fuzz_roughness);
+            fuzz_color = Reflectance(p.fuzz_color.Evaluate(uv));
+            fuzz_e = fuzz_view.z > 0 ? controls.fuzz_weight * fuzz->Albedo() : 0;
         }
-        coat_comp =
-            1.0f + coat.AverageFresnel() * (1.0f - coat_albedo.reflector) / std::max(coat_albedo.reflector, 1e-6f);
-        coat_e = glm::clamp(coat_albedo.dielectric * coat_comp, 0.0f, 1.0f);
-        fuzz_e = fuzz_view.z > 0 ? controls.fuzz_weight * fuzz.Albedo() : 0;
-        diffuse_weight = opaque_dielectric_weight * (Vector3f(1) - dielectric_energy) * controls.base_weight *
-                         (1.0f - controls.subsurface_weight);
-        subsurface_weight = opaque_dielectric_weight * (Vector3f(1) - dielectric_energy) * controls.subsurface_weight;
+
+        specular_tint = (!front_face && !p.geometry_thin_walled) ? Vector3f(1.0f)
+                                                                 : Reflectance(p.specular_color.Evaluate(uv));
+
+        if (has_opaque || has_metal) {
+            color = Reflectance(p.base_color.Evaluate(uv));
+            if (has_subsurface)
+                subsurface_color = Reflectance(p.subsurface_color.Evaluate(uv));
+        }
+
+        if (has_coat) {
+            coat_color = Reflectance(p.coat_color.Evaluate(uv));
+            const auto& coat = Coat();
+            const auto coat_albedo = coat_view.z > 0 ? coat.Albedo(coat_view) : SurfaceLobes::GGXAlbedo{1, 0, 0};
+            coat_comp =
+                1.0f + coat.AverageFresnel() * (1.0f - coat_albedo.reflector) / std::max(coat_albedo.reflector, 1e-6f);
+            coat_e = glm::clamp(coat_albedo.dielectric * coat_comp, 0.0f, 1.0f);
+        }
+
+        Vector3f dielectric_energy(0.0f);
+        Vector3f metal_e(0.0f);
+        if (has_opaque || has_metal) {
+            const auto base_albedo = base.Albedo(v);
+            const float missing = (1.0f - base_albedo.reflector) / std::max(base_albedo.reflector, 1e-6f);
+            // Turquin multiple-scattering approximation. Directional albedos use
+            // exactly the same Fresnel/Smith model as the single-scattering lobe.
+            dielectric_comp = 1.0f + base.AverageFresnel() * missing;
+            const float dielectric_e = glm::clamp(base_albedo.dielectric * dielectric_comp, 0.0f, 1.0f);
+            dielectric_factor = Vector3f(dielectric_comp);
+            dielectric_energy = Vector3f(dielectric_e);
+            if (has_metal) {
+                metal_f0 = controls.base_weight * color;
+                constexpr float edge_cosine = 1.0f / 7.0f;
+                const float edge_schlick = Pow5(1.0f - edge_cosine);
+                edge_coefficient = (metal_f0 + (Vector3f(1.0f) - metal_f0) * edge_schlick) *
+                                   (Vector3f(1.0f) - specular_tint) / (edge_cosine * edge_schlick * (1.0f - edge_cosine));
+                // 2*integral_0^1 c^2*(1-c)^6 dc = 1/126. Extreme artistic F82
+                // inputs can undershoot zero; clamp Fresnel and its mean to physical bounds.
+                const Vector3f metal_average =
+                    Reflectance(metal_f0 + (Vector3f(1.0f) - metal_f0) / 21.0f - edge_coefficient / 126.0f);
+                metal_comp = Vector3f(1.0f) + metal_average * missing;
+                metal_e =
+                    glm::max(Vector3f(0.0f), metal_f0 * (base_albedo.reflector - base_albedo.grazing) +
+                                                 Vector3f(base_albedo.grazing) -
+                                                 edge_coefficient * base.EdgeTintAlbedo(v)) *
+                    metal_comp * std::min(controls.specular_weight, 1.0f);
+            }
+            if (base.HasFilm()) {
+                dielectric_factor = Vector3f(1) + base.FilmAverageFresnel() * missing;
+                dielectric_energy = glm::mix(dielectric_energy, Reflectance(base.FilmAlbedo(v) * dielectric_factor),
+                                             controls.thin_film_weight);
+                if (has_metal) {
+                    film_metal_comp = Vector3f(1) + base.FilmAverageFresnel(true) * missing;
+                    metal_e = glm::mix(metal_e,
+                                       base.FilmAlbedo(v, true) * film_metal_comp *
+                                           std::min(controls.specular_weight, 1.0f),
+                                       controls.thin_film_weight);
+                }
+            }
+            diffuse_weight = opaque_dielectric_weight * (Vector3f(1) - dielectric_energy) * controls.base_weight *
+                             (1.0f - controls.subsurface_weight);
+            subsurface_weight =
+                opaque_dielectric_weight * (Vector3f(1) - dielectric_energy) * controls.subsurface_weight;
+        }
 
         // Approximate inter-reflection darkening under the coat (OpenPBR).
-        const float coat_eta = controls.coat_ior / p.exterior_ior;
-        const float kr = 1.0f - (1.0f - coat.AverageFresnel()) / (coat_eta * coat_eta);
-        const float ks = coat_view.z > 0 ? coat.Fresnel(coat_view.z) : 0;
-        const float rd = glm::mix(1.0f, controls.specular_roughness, base.Fresnel(v.z));
-        const float rb = glm::mix(rd, controls.specular_roughness, controls.metalness);
-        const float k = glm::mix(ks, kr, rb);
-        const Vector3f opaque_estimate =
-            glm::mix(controls.base_weight * color, subsurface_color, controls.subsurface_weight);
-        const Vector3f base_estimate =
-            glm::mix(opaque_estimate, metal_f0 * std::min(controls.specular_weight, 1.0f), controls.metalness);
-        const Vector3f d = (1.0f - k) / glm::max(Vector3f(1.0f) - base_estimate * k, Vector3f(1e-6f));
-        darkening = glm::mix(Vector3f(1.0f), d, p.coat_weight.value * controls.coat_darkening);
+        if (has_coat && (has_opaque || has_metal) && controls.coat_darkening > 0.0f) {
+            const auto& coat = Coat();
+            const float coat_eta = controls.coat_ior / p.exterior_ior;
+            const float kr = 1.0f - (1.0f - coat.AverageFresnel()) / (coat_eta * coat_eta);
+            const float ks = coat_view.z > 0 ? coat.Fresnel(coat_view.z) : 0;
+            const float rd = glm::mix(1.0f, controls.specular_roughness, base.Fresnel(v.z));
+            const float rb = glm::mix(rd, controls.specular_roughness, controls.metalness);
+            const float k = glm::mix(ks, kr, rb);
+            const Vector3f opaque_estimate =
+                glm::mix(controls.base_weight * color, subsurface_color, controls.subsurface_weight);
+            const Vector3f base_estimate =
+                glm::mix(opaque_estimate, metal_f0 * std::min(controls.specular_weight, 1.0f), controls.metalness);
+            const Vector3f d = (1.0f - k) / glm::max(Vector3f(1.0f) - base_estimate * k, Vector3f(1e-6f));
+            darkening = glm::mix(Vector3f(1.0f), d, p.coat_weight.value * controls.coat_darkening);
+        }
 
         const Vector3f attenuation = BaseAttenuation(v);
-        probability[DiffuseLobe] =
-            Brightness(attenuation * diffuse_weight * SurfaceLobes::EONAlbedo(v.z, controls.diffuse_roughness, color));
-        probability[BaseSpecularLobe] =
-            Brightness(attenuation *
-                       (opaque_dielectric_weight * specular_tint * dielectric_energy + controls.metalness * metal_e));
-        // Keep support when clamping a negative F82 fit leaves a positive lobe.
-        if (controls.metalness * controls.specular_weight > 0.0f)
-            probability[BaseSpecularLobe] = std::max(
-                probability[BaseSpecularLobe], 1e-4f * controls.metalness * std::min(controls.specular_weight, 1.0f));
+        if (has_opaque && controls.base_weight > 0.0f && controls.subsurface_weight < 1.0f)
+            probability[DiffuseLobe] = Brightness(attenuation * diffuse_weight *
+                                                  SurfaceLobes::EONAlbedo(v.z, controls.diffuse_roughness, color));
+        if (has_opaque || has_metal) {
+            probability[BaseSpecularLobe] =
+                Brightness(attenuation *
+                           (opaque_dielectric_weight * specular_tint * dielectric_energy + controls.metalness * metal_e));
+            // Keep support when clamping a negative F82 fit leaves a positive lobe.
+            if (controls.metalness * controls.specular_weight > 0.0f)
+                probability[BaseSpecularLobe] = std::max(
+                    probability[BaseSpecularLobe], 1e-4f * controls.metalness * std::min(controls.specular_weight, 1.0f));
+        }
         probability[CoatLobe] = (1.0f - fuzz_e) * coat_reflection_weight * coat_e;
         probability[FuzzLobe] = fuzz_e * Brightness(fuzz_color);
-        const float glass_fresnel = glass.Fresnel(v.z);
-        probability[TransmissionLobe] =
-            glass_weight *
-            (glass_fresnel + (1.0f - glass_fresnel) * Brightness(transmission_tint) / (glass.Eta() * glass.Eta()));
-        if (p.geometry_thin_walled) {
-            const auto weights = sheet.Weights(v.z);
-            probability[TransmissionLobe] =
-                glass_weight * Brightness(specular_tint * weights.reflection + weights.transmission);
+        if (glass_weight > 0.0f) {
+            transmission_tint =
+                p.transmission_depth == 0.0f ? Reflectance(p.transmission_color.Evaluate(uv)) : Vector3f(1.0f);
+            if (p.geometry_thin_walled) {
+                sheet.emplace(base, BaseIOR(p, uv), Reflectance(p.transmission_color.Evaluate(uv)));
+                const auto weights = sheet->Weights(v.z);
+                probability[TransmissionLobe] =
+                    glass_weight * Brightness(specular_tint * weights.reflection + weights.transmission);
+            } else {
+                const double base_eta = double(BaseIOR(p, uv, interior_nd));
+                glass.emplace(base, front_face ? base_eta : 1.0 / base_eta, !front_face);
+                const float glass_fresnel = glass->Fresnel(v.z);
+                probability[TransmissionLobe] =
+                    glass_weight * (glass_fresnel + (1.0f - glass_fresnel) * Brightness(transmission_tint) /
+                                                        (glass->Eta() * glass->Eta()));
+            }
+            if (layered_glass)
+                probability[TransmissionLobe] = glass_weight;
+            probability[TransmissionLobe] *= 1.0f - fuzz_e;
         }
-        if (layered_glass)
-            probability[TransmissionLobe] = glass_weight;
-        probability[TransmissionLobe] *= 1.0f - fuzz_e;
-        probability[SubsurfaceLobe] = Brightness(attenuation * subsurface_weight * subsurface_color);
-        // A finite black (purely absorbing) volume still has ballistic
-        // transmission. Its semi-infinite albedo is not a valid support test.
-        if (controls.subsurface_volume)
-            probability[SubsurfaceLobe] =
-                std::max(probability[SubsurfaceLobe], .05f * Brightness(attenuation * subsurface_weight));
+        if (has_subsurface) {
+            probability[SubsurfaceLobe] = Brightness(attenuation * subsurface_weight * subsurface_color);
+            // A finite black (purely absorbing) volume still has ballistic
+            // transmission. Its semi-infinite albedo is not a valid support test.
+            if (controls.subsurface_volume)
+                probability[SubsurfaceLobe] =
+                    std::max(probability[SubsurfaceLobe], .05f * Brightness(attenuation * subsurface_weight));
+        }
         float sum = 0.0f;
         for (float weight : probability)
             sum += weight;
@@ -401,6 +476,8 @@ struct ShadingPoint {
 
     Vector3f BaseAttenuation(const Vector3f& l) const
     {
+        if (!has_coat)
+            return Vector3f(1.0f - fuzz_e);
         const float eta = controls.coat_ior / p.exterior_ior;
         const float eta2 = eta * eta;
         const float lc = (to_coat * l).z;
@@ -414,17 +491,24 @@ struct ShadingPoint {
 
     Vector3f BaseFresnel(float cosine) const
     {
-        const float schlick = Pow5(1.0f - cosine);
-        const Vector3f fm = Reflectance(metal_f0 + (Vector3f(1.0f) - metal_f0) * schlick -
-                                        edge_coefficient * cosine * schlick * (1.0f - cosine));
-        const Vector3f bare = opaque_dielectric_weight * specular_tint * (base.Fresnel(cosine) * dielectric_comp) +
-                              controls.metalness * std::min(controls.specular_weight, 1.0f) * fm * metal_comp;
+        const auto& base = Base();
+        Vector3f bare(0.0f);
+        if (has_opaque)
+            bare += opaque_dielectric_weight * specular_tint * (base.Fresnel(cosine) * dielectric_comp);
+        if (has_metal) {
+            const float schlick = Pow5(1.0f - cosine);
+            const Vector3f fm = Reflectance(metal_f0 + (Vector3f(1.0f) - metal_f0) * schlick -
+                                            edge_coefficient * cosine * schlick * (1.0f - cosine));
+            bare += controls.metalness * std::min(controls.specular_weight, 1.0f) * fm * metal_comp;
+        }
         if (!base.HasFilm())
             return bare;
-        const Vector3f covered =
-            opaque_dielectric_weight * specular_tint * base.FilmFresnel(cosine) * dielectric_factor +
-            controls.metalness * std::min(controls.specular_weight, 1.0f) * base.FilmMetalFresnel(cosine) *
-                film_metal_comp;
+        Vector3f covered(0.0f);
+        if (has_opaque)
+            covered += opaque_dielectric_weight * specular_tint * base.FilmFresnel(cosine) * dielectric_factor;
+        if (has_metal)
+            covered += controls.metalness * std::min(controls.specular_weight, 1.0f) * base.FilmMetalFresnel(cosine) *
+                       film_metal_comp;
         return glm::mix(bare, covered, controls.thin_film_weight);
     }
 
@@ -437,13 +521,13 @@ struct ShadingPoint {
         Vector3f glass_value(0.0f);
         if (glass_weight > 0.0f && !layered_glass) {
             if (p.geometry_thin_walled)
-                glass_value = sheet.Evaluate(v, l, glass_pdf);
+                glass_value = sheet->Evaluate(v, l, glass_pdf);
             else
-                glass_value = glass.Evaluate(v, l, glass_pdf) * (l.z < 0.0f ? transmission_tint : Vector3f(1.0f));
+                glass_value = glass->Evaluate(v, l, glass_pdf) * (l.z < 0.0f ? transmission_tint : Vector3f(1.0f));
         }
         pdf = probability[TransmissionLobe] * glass_pdf;
         Vector3f local_subsurface(0.0f);
-        if (!controls.subsurface_volume) {
+        if (has_subsurface && !controls.subsurface_volume) {
             const float split = p.geometry_thin_walled
                                     ? 0.5f * (1.0f + (l.z < 0.0f ? 1.0f : -1.0f) * controls.subsurface_anisotropy)
                                     : (l.z > 0.0f ? 1.0f : 0.0f);
@@ -454,23 +538,38 @@ struct ShadingPoint {
         }
         if (l.z < 0.0f)
             return (1.0f - fuzz_e) * glass_weight * glass_value + local_subsurface;
-        const float vh = glm::clamp(glm::dot(v, glm::normalize(v + l)), 0.0f, 1.0f);
-        const Vector3f substrate = diffuse_weight * SurfaceLobes::EON(v, l, controls.diffuse_roughness, color) +
-                                   BaseFresnel(vh) * base.Evaluate(v, l);
-        const float fuzz_pdf = fuzz_view.z > 0 ? fuzz.Pdf(to_fuzz * l) : 0;
-        const Vector3f coat_light = to_coat * l;
-        const bool coat_visible = coat_view.z > 0 && coat_light.z > 0;
-        const float coat_vh =
-            coat_visible ? glm::clamp(glm::dot(coat_view, glm::normalize(coat_view + coat_light)), 0.0f, 1.0f) : 0;
-        pdf += probability[DiffuseLobe] * l.z * INV_PI + probability[BaseSpecularLobe] * base.Pdf(v, l) +
-               probability[CoatLobe] * (coat_visible ? coat.Pdf(coat_view, coat_light) : 0) +
-               probability[FuzzLobe] * fuzz_pdf;
-        return local_subsurface + (1.0f - fuzz_e) * specular_tint * (glass_weight * glass_value) +
-               BaseAttenuation(l) * substrate +
-               Vector3f(coat_visible ? (1.0f - fuzz_e) * coat_reflection_weight * coat_comp * coat.Fresnel(coat_vh) *
-                                           coat.Evaluate(coat_view, coat_light) * coat_light.z / l.z
-                                     : 0) +
-               fuzz_e * fuzz_color * (fuzz_pdf / l.z);
+        Vector3f substrate(0.0f);
+        if (probability[DiffuseLobe] > 0.0f) {
+            substrate += diffuse_weight * SurfaceLobes::EON(v, l, controls.diffuse_roughness, color);
+            pdf += probability[DiffuseLobe] * l.z * INV_PI;
+        }
+        if (has_opaque || has_metal) {
+            if (probability[BaseSpecularLobe] > 0.0f || has_metal || controls.specular_weight > 0.0f) {
+                const float vh = glm::clamp(glm::dot(v, glm::normalize(v + l)), 0.0f, 1.0f);
+                const auto& base = Base();
+                substrate += BaseFresnel(vh) * base.Evaluate(v, l);
+                pdf += probability[BaseSpecularLobe] * base.Pdf(v, l);
+            }
+        }
+        Vector3f total = local_subsurface + (1.0f - fuzz_e) * specular_tint * (glass_weight * glass_value);
+        if (has_opaque || has_metal)
+            total += BaseAttenuation(l) * substrate;
+        if (has_coat && coat_reflection_weight > 0.0f) {
+            const auto& coat = Coat();
+            const Vector3f coat_light = to_coat * l;
+            if (coat_view.z > 0 && coat_light.z > 0) {
+                const float coat_vh = glm::clamp(glm::dot(coat_view, glm::normalize(coat_view + coat_light)), 0.0f, 1.0f);
+                pdf += probability[CoatLobe] * coat.Pdf(coat_view, coat_light);
+                total += Vector3f((1.0f - fuzz_e) * coat_reflection_weight * coat_comp * coat.Fresnel(coat_vh) *
+                                  coat.Evaluate(coat_view, coat_light) * coat_light.z / l.z);
+            }
+        }
+        if (has_fuzz && fuzz_view.z > 0) {
+            const float fuzz_pdf = fuzz->Pdf(to_fuzz * l);
+            pdf += probability[FuzzLobe] * fuzz_pdf;
+            total += fuzz_e * fuzz_color * (fuzz_pdf / l.z);
+        }
+        return total;
     }
 
     Vector3f DeltaValue(const Vector3f& l, float& mass) const
@@ -480,8 +579,8 @@ struct ShadingPoint {
         if (l.z == 0)
             return value;
         const bool base_direction = glm::length2(l - Vector3f(-v.x, -v.y, v.z)) < 1e-12f;
-        if (glass_weight > 0.0f && !layered_glass && p.geometry_thin_walled && sheet.IsDelta()) {
-            const auto weights = sheet.Weights(v.z);
+        if (glass_weight > 0.0f && !layered_glass && p.geometry_thin_walled && sheet->IsDelta()) {
+            const auto weights = sheet->Weights(v.z);
             const float pr = weights.ReflectionProbability();
             if (l.z < 0.0f) {
                 if (glm::length2(l + v) >= 1e-12f)
@@ -493,14 +592,14 @@ struct ShadingPoint {
                 mass += probability[TransmissionLobe] * pr;
                 value += (1.0f - fuzz_e) * glass_weight * specular_tint * weights.reflection;
             }
-        } else if (glass_weight > 0.0f && !layered_glass && !p.geometry_thin_walled && glass.IsDelta()) {
-            const float f = glass.Fresnel(v.z);
+        } else if (glass_weight > 0.0f && !layered_glass && !p.geometry_thin_walled && glass->IsDelta()) {
+            const float f = glass->Fresnel(v.z);
             if (l.z < 0.0f) {
-                if (glm::length2(l - glm::refract(-v, Vector3f(0, 0, 1), 1.0f / glass.Eta())) >= 1e-12f)
+                if (glm::length2(l - glm::refract(-v, Vector3f(0, 0, 1), 1.0f / glass->Eta())) >= 1e-12f)
                     return value;
                 mass = probability[TransmissionLobe] * (1.0f - f);
                 return (1.0f - fuzz_e) * glass_weight * transmission_tint * (1.0f - f) /
-                       (std::abs(l.z) * glass.Eta() * glass.Eta());
+                       (std::abs(l.z) * glass->Eta() * glass->Eta());
             }
             if (base_direction) {
                 mass += probability[TransmissionLobe] * f;
@@ -508,15 +607,18 @@ struct ShadingPoint {
             }
         }
         // Coincident delta lobes must be summed in the same discrete measure.
-        if (base.IsDelta() && base_direction) {
+        if ((has_opaque || has_metal) && Base().IsDelta() && base_direction) {
             value += BaseAttenuation(l) * BaseFresnel(v.z);
             mass += probability[BaseSpecularLobe];
         }
-        const Vector3f cl = to_coat * l;
-        if (coat.IsDelta() && coat_view.z > 0 &&
-            glm::length2(cl - Vector3f(-coat_view.x, -coat_view.y, coat_view.z)) < 1e-12f) {
-            value += Vector3f((1.0f - fuzz_e) * coat_reflection_weight * coat.Fresnel(coat_view.z));
-            mass += probability[CoatLobe];
+        if (has_coat) {
+            const auto& coat = Coat();
+            const Vector3f cl = to_coat * l;
+            if (coat.IsDelta() && coat_view.z > 0 &&
+                glm::length2(cl - Vector3f(-coat_view.x, -coat_view.y, coat_view.z)) < 1e-12f) {
+                value += Vector3f((1.0f - fuzz_e) * coat_reflection_weight * coat.Fresnel(coat_view.z));
+                mass += probability[CoatLobe];
+            }
         }
         return value / l.z;
     }
@@ -669,11 +771,11 @@ BSDFSample OpenPBR::Sample(const Ray& ray, const Hit_Payload& hit, Sampler& samp
     if (lobe == DiffuseLobe)
         l = SurfaceLobes::CosineSample(u);
     else if (lobe == BaseSpecularLobe)
-        l = point.base.Sample(v, u);
+        l = point.Base().Sample(v, u);
     else if (lobe == CoatLobe)
-        l = glm::transpose(point.to_coat) * point.coat.Sample(point.coat_view, u);
+        l = glm::transpose(point.to_coat) * point.Coat().Sample(point.coat_view, u);
     else if (lobe == FuzzLobe)
-        l = glm::transpose(point.to_fuzz) * point.fuzz.Sample(u);
+        l = glm::transpose(point.to_fuzz) * point.fuzz->Sample(u);
     else if (lobe == SubsurfaceLobe) {
         l = SurfaceLobes::CosineSample(u);
         if (parameters.geometry_thin_walled &&
@@ -681,13 +783,13 @@ BSDFSample OpenPBR::Sample(const Ray& ray, const Hit_Payload& hit, Sampler& samp
             l.z = -l.z;
     } else {
         if (parameters.geometry_thin_walled) {
-            const auto sampled = point.sheet.Sample(v, u, sampler.random_float());
+            const auto sampled = point.sheet->Sample(v, u, sampler.random_float());
             if (sampled.pdf <= 0.0f)
                 return result;
             l = sampled.direction;
             result.delta = sampled.delta;
         } else {
-            const auto sampled = point.glass.Sample(v, u, sampler.random_float());
+            const auto sampled = point.glass->Sample(v, u, sampler.random_float());
             if (sampled.pdf <= 0.0f)
                 return result;
             l = sampled.direction;
@@ -701,8 +803,8 @@ BSDFSample OpenPBR::Sample(const Ray& ray, const Hit_Payload& hit, Sampler& samp
         return BSDFSample{};
     if ((l.z > 0.0f) != GeometricReflection(hit, view, result.direction))
         return BSDFSample{};
-    result.delta = result.delta || (lobe == BaseSpecularLobe && point.base.IsDelta()) ||
-                   (lobe == CoatLobe && point.coat.IsDelta());
+    result.delta = result.delta || (lobe == BaseSpecularLobe && point.Base().IsDelta()) ||
+                   (lobe == CoatLobe && point.Coat().IsDelta());
     result.value = result.delta ? point.DeltaValue(l, result.pdf) : point.Evaluate(l, result.pdf);
     result.value *= opacity;
     result.pdf *= opacity;
@@ -857,17 +959,32 @@ Vector3f OpenPBR::Emit(const Ray& ray, const Hit_Payload& hit, float u, float v)
     }
     if (!hit.front_face && !parameters.geometry_thin_walled)
         return Vector3f(0.0f);
-    const ShadingFrame frame(hit, GetSurfaceNormal(hit), parameters.geometry_tangent.get());
+    const auto& p = parameters;
+    if (p.coat_weight.value == 0.0f && p.fuzz_weight.value == 0.0f) {
+        if (glm::dot(GetSurfaceNormal(hit), -glm::normalize(ray.direction())) <= 0.0f)
+            return Vector3f(0.0f);
+        return Emit(Vector2f(u, v));
+    }
+    const ShadingFrame frame(hit, GetSurfaceNormal(hit), p.geometry_tangent.get());
     const Vector3f view = frame.Local(-glm::normalize(ray.direction()));
     if (view.z <= 0.0f)
         return Vector3f(0.0f);
-    const auto& p = parameters;
     const Vector3f coat_view = CoatTransform(p, hit, frame) * view;
-    const float fuzz_roughness = glm::clamp(p.fuzz_roughness.Evaluate(Vector2f(u, v)), 0.0f, 1.0f);
-    const float fuzz_weight = glm::clamp(p.fuzz_weight.Evaluate(Vector2f(u, v)), 0.0f, 1.0f);
-    const Vector3f fuzz_view = FuzzTransform(CoatTransform(p, hit, frame), p.coat_weight.value) * view;
-    const SurfaceLobes::Fuzz fuzz(fuzz_view, fuzz_roughness);
-    const auto local_coat = ResolveCoat(p, Vector2f(u, v), coat);
+    float fuzz_e = 0.0f;
+    if (p.fuzz_weight.value > 0.0f) {
+        const float fuzz_roughness = glm::clamp(p.fuzz_roughness.Evaluate(Vector2f(u, v)), 0.0f, 1.0f);
+        const float fuzz_weight = glm::clamp(p.fuzz_weight.Evaluate(Vector2f(u, v)), 0.0f, 1.0f);
+        const Vector3f fuzz_view = FuzzTransform(CoatTransform(p, hit, frame), p.coat_weight.value) * view;
+        if (fuzz_view.z > 0 && fuzz_weight > 0.0f) {
+            const SurfaceLobes::Fuzz fuzz(fuzz_view, fuzz_roughness);
+            fuzz_e = fuzz_weight * fuzz.Albedo();
+        }
+    }
+    if (p.coat_weight.value == 0.0f)
+        return Emit(Vector2f(u, v)) * (1.0f - fuzz_e);
+    ResolvedLobe local_coat_lobe;
+    ResolveCoatInto(local_coat_lobe, p, Vector2f(u, v), coat);
+    const auto& local_coat = local_coat_lobe.Get();
     const auto coat_albedo = coat_view.z > 0 ? local_coat.Albedo(coat_view) : SurfaceLobes::GGXAlbedo{1, 0, 0};
     const float coat_comp =
         1.0f + local_coat.AverageFresnel() * (1.0f - coat_albedo.reflector) / std::max(coat_albedo.reflector, 1e-6f);
@@ -876,7 +993,7 @@ Vector3f OpenPBR::Emit(const Ray& ray, const Hit_Payload& hit, float u, float v)
     const float cos_t = std::sqrt(std::max(1e-8f, 1.0f - (1.0f - coat_view.z * coat_view.z) / (coat_eta * coat_eta)));
     // One outward pass, unlike the double-pass coat tint of base reflection.
     const Vector3f tint = glm::pow(Reflectance(p.coat_color.Evaluate(Vector2f(u, v))), Vector3f(0.5f / cos_t));
-    return Emit(Vector2f(u, v)) * (1.0f - (fuzz_view.z > 0 ? fuzz_weight * fuzz.Albedo() : 0)) *
+    return Emit(Vector2f(u, v)) * (1.0f - fuzz_e) *
            (1.0f - p.coat_weight.value * coat_e) * glm::mix(Vector3f(1.0f), tint, p.coat_weight.value);
 }
 

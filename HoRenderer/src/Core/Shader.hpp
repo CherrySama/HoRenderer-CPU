@@ -4,6 +4,7 @@
 #pragma once
 
 #include "Util.hpp"
+#include <glad/glad.h>
 
 class Shader
 {

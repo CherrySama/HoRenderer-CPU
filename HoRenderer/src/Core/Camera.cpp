@@ -55,11 +55,6 @@ void Camera::SetResolution(int width)
     Create(resized);
 }
 
-void Camera::MoveTo(Vector3f pos)
-{
-    cameraPos = pos;
-}
-
 Vector3f Camera::DefocusDisk(Sampler &sampler) const
 {
     auto p = sampler.random_unit_2Dvector();

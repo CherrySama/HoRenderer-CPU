@@ -10,10 +10,6 @@ extern const int SobolMatricesDim;      // 1024
 extern const int SobolMatricesSize;     // 52
 extern const uint32_t SobolMatrices[];  
 
-struct SamplerParams {
-    FilterType filter_type;
-};
-
 enum class SamplingSequence { Sobol, Independent };
 
 class Sampler {
@@ -33,13 +29,9 @@ public:
 
     float random_float() const;
     Vector2f get_2d_sample() const;
-    Vector3f random_unit_vector() const;
     Vector3f random_unit_2Dvector() const;
     Vector3f sample_square() const;
 
-    Vector3f SampleCosineHemisphere(const Vector3f &normal) const;
-    Vector3f SampleUniformHemisphere(const Vector3f &normal) const;
-    
     void SetCurrentSample(int sample_index);
     void SetPixel(int x, int y);
     

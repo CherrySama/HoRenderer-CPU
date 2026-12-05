@@ -13,8 +13,8 @@
 class ProgressiveImage {
 public:
     ProgressiveImage(int width, int height, int threads);
-    // rgba: 4 floats per pixel; albedo and normal: 3 floats per pixel.
-    void AddSample(const float* rgba, const float* albedo, const float* normal);
+    // rgb, albedo and normal: tightly packed 3 floats per pixel.
+    void AddSample(const float* rgb, const float* albedo, const float* normal);
     const float* DisplayPixels() const;
     unsigned int SampleCount() const { return samples; }
     bool DisplayUpdated() const { return display_updated; }

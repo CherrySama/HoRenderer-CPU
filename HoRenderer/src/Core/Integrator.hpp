@@ -26,7 +26,7 @@ public:
         SetNumThreads(threads);
         Resize(width, height);
     }
-    ~Integrator();
+    ~Integrator() = default;
 
     void RenderImage(Camera &cam, Scene &world, Sampler &sampler, int sample_index);
     void write_radiance(int u, int v, const Vector3f &radiance);
@@ -48,7 +48,6 @@ public:
     const float* GetFloatPixels() const;
     const float* GetAlbedoPixels() const { return albedo_pixels.get(); }
     const float* GetNormalPixels() const { return normal_pixels.get(); }
-    void Clean();
 
 private:
     int width, height;

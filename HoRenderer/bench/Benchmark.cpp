@@ -149,9 +149,8 @@ int main(int argc, char** argv)
         const auto start = std::chrono::steady_clock::now();
         for (int s = 0; s < spp; ++s) {
             setup.integrator->RenderImage(*setup.camera, *setup.scene, *setup.sampler, s);
-            const float* rgba = setup.integrator->GetFloatPixels();
-            for (size_t i = 0; i < size_t(w) * h; ++i)
-                for (int k = 0; k < 3; ++k) sum[i * 3 + k] += rgba[i * 4 + k];
+            const float* rgb = setup.integrator->GetFloatPixels();
+            for (size_t k = 0; k < sum.size(); ++k) sum[k] += rgb[k];
         }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 

@@ -62,9 +62,8 @@ namespace RendererScene
         auto emitMaterial = EmissiveSurface(Vector3f(6.0f));
 
         // model and material bindings
-        auto fm = FileManager::getInstance();
-        fm->init();
-        auto data = LoadOBJ(fm->getModelPath("mclaren/f1_2021_mclaren_mcl35m.obj"));
+        const auto& fm = FileManager::Instance();
+        auto data = LoadOBJ(fm.getModelPath("mclaren/f1_2021_mclaren_mcl35m.obj"));
         // This converted asset has Y-up positions but Z-up vertex normals.
         // Apply the missing -90 degree X rotation to its normals only; this is
         // an asset correction, not an OBJ convention or a loader heuristic.
@@ -129,7 +128,7 @@ namespace RendererScene
         // Side reflections reveal the clearcoat and dark components that a
         // single overhead softbox leaves facing a black environment.
         scene->AddEnvLight(std::make_shared<InfiniteAreaLight>(
-            std::make_shared<HDRTexture>(fm->getEnvBGPath("studio.hdr")), 0.7f));
+            std::make_shared<HDRTexture>(fm.getEnvBGPath("studio.hdr")), 0.7f));
 
         scene->BuildBVH();
         scene->BuildLightTable();
@@ -217,10 +216,9 @@ namespace RendererScene
         //                                   box2_transform,
         //                                   whiteMaterial);
         // scene->Add(box2);
-        auto fm = FileManager::getInstance();
-        fm->init();
+        const auto& fm = FileManager::Instance();
         Transform dragon_transform = Transform::Translate(Vector3f(200.0f, 80.0f, 200.0f)) * Transform::Rotate(Vector3f(0.0f, 25.0f, 0.0f)) * Transform::Scale(300.0f);
-        auto dragon_mesh = std::make_shared<Mesh>(fm->getModelPath("dragon.obj"),
+        auto dragon_mesh = std::make_shared<Mesh>(fm.getModelPath("dragon.obj"),
                                                   dragon_transform,
                                                   clearFrostedGlassMaterial,
                                                   0,
@@ -277,9 +275,8 @@ namespace RendererScene
                                                 EmissiveSurface(Vector3f(0.9f, 0.95f, 1.05f)));
         scene->AddLights(std::make_shared<QuadAreaLight>(fill_quad));
 
-        auto fm = FileManager::getInstance();
-        fm->init();
-        const auto vdb_path = fm->getModelPath("bunny_smoke/bunny_smoke.vdb");
+        const auto& fm = FileManager::Instance();
+        const auto vdb_path = fm.getModelPath("bunny_smoke/bunny_smoke.vdb");
         AABB local_bounds;
         {
             const VdbDensityField local_density(vdb_path);
@@ -350,9 +347,8 @@ namespace RendererScene
         auto frostedGlassMaterial = std::make_shared<OpenPBR>(glass);
 
         // Env Light
-        auto fm = FileManager::getInstance();
-        fm->init();
-        auto hdr_texture = std::make_shared<HDRTexture>(fm->getEnvBGPath("industrial.hdr").c_str());
+        const auto& fm = FileManager::Instance();
+        auto hdr_texture = std::make_shared<HDRTexture>(fm.getEnvBGPath("industrial.hdr").c_str());
         auto env_light = std::make_shared<InfiniteAreaLight>(hdr_texture, 1.0f);
         scene->AddEnvLight(env_light);
 
@@ -375,7 +371,7 @@ namespace RendererScene
 
         // model
         Transform dragon_transform = Transform::Translate(Vector3f(250.0f, 90.0f, 200.0f)) * Transform::Rotate(Vector3f(0.0f, -20.0f, 0.0f)) * Transform::Scale(300.0f);
-        auto dragon_mesh = std::make_shared<Mesh>(fm->getModelPath("dragon.obj"),
+        auto dragon_mesh = std::make_shared<Mesh>(fm.getModelPath("dragon.obj"),
                                                   dragon_transform,
                                                   frostedGlassMaterial);
         scene->Add(dragon_mesh);

@@ -6,6 +6,9 @@
 #include "Util.hpp"
 #include "Hittable.hpp"
 
+class Light;
+class InfiniteAreaLight;
+
 
 class AliasTable1D {
 public:
@@ -77,7 +80,6 @@ public:
     Vector3f EvaluateEnvLight(const Ray &ray, float &pdf) const;
 
     // Media Management
-    int GetCurrentMediumId(const Ray &ray, const Hit_Payload *last_hit = nullptr) const;
     int UpdateMediumId(const Ray &ray, const Hit_Payload &hit, int current_medium_id) const;
     
 private:

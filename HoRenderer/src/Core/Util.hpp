@@ -4,10 +4,10 @@
 #pragma once
 
 #include <iostream>
+#include <iomanip>
 #include <algorithm>
 #include <memory>
 #include <cstdlib>
-#include <random>
 #include <cmath>
 #include <omp.h>
 #include <cstring>
@@ -16,15 +16,9 @@
 #include <filesystem>
 #include <vector>
 #include <sstream>
-#include <queue>
 #include <map>
 #include <chrono>
 #include <stdexcept>
-#include <glad/glad.h>
-#ifndef GLFW_INCLUDE_NONE
-#define GLFW_INCLUDE_NONE
-#endif
-#include <GLFW/glfw3.h>
 #include <embree4/rtcore.h>
 #include <embree4/rtcore_scene.h>
 #include <glm/glm.hpp>
@@ -34,56 +28,18 @@
 #include <glm/gtx/quaternion.hpp>
 
 
-class FileManager;
 class Integrator;
-class Renderer;
-class RenderPass;
-class Shader;
 class Ray;
 class Hittable;
 class Hit_Payload;
 class Scene;
-class AliasTable1D;
-class AliasTable2D;
 class Camera;
 class Sampler;
-class ProgressTracker;
-
-class Sphere;
-class Quad;
-class Box;
 class Mesh;
-
 class Material;
-
 class Medium;
-class HomogeneousMedium;
-class HeterogeneousMedium;
-class DensityField;
-class ConstantDensityField;
-class LinearDensityField;
-class GridDensityField;
-class PhaseFunction;
-class IsotropicPhase;
-class HenyeyGreensteinPhase;
-
-class AABB;
-class Filter;
-class UniformFilter;
-class GaussianFilter;
-class TentFilter;
-
 class Texture;
-class SolidTexture;
-class ImageTexture;
-class HDRTexture;
-
-class Transform;
-
 class Light;
-class QuadAreaLight;
-class SphereAreaLight;
-class InfiniteAreaLight;
 
 
 using Vector2u = glm::uvec2;

@@ -28,7 +28,6 @@ public:
     void Create(const CameraParams& params);
     // Re-create the same view at a new pixel width (aspect ratio unchanged).
     void SetResolution(int width);
-    void MoveTo(Vector3f pos);
 
     int GetMediumId() const { return medium_id; }
     Vector3f DefocusDisk(Sampler &sampler) const;

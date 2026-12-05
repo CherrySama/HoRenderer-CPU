@@ -46,16 +46,13 @@ void ProgressiveImage::CheckDenoiser()
         throw std::runtime_error(std::string("OIDN: ") + (message ? message : "unknown error"));
 }
 
-void ProgressiveImage::AddSample(const float* rgba, const float* sample_albedo, const float* sample_normal)
+void ProgressiveImage::AddSample(const float* rgb, const float* sample_albedo, const float* sample_normal)
 {
     const float weight = 1.f / ++samples;
-    for (size_t i = 0; i < radiance.size() / 3; ++i) {
-        for (int c = 0; c < 3; ++c) {
-            const size_t k = i * 3 + c;
-            radiance[k] += (rgba[i * 4 + c] - radiance[k]) * weight;
-            albedo[k] += (sample_albedo[k] - albedo[k]) * weight;
-            normal[k] += (sample_normal[k] - normal[k]) * weight;
-        }
+    for (size_t k = 0; k < radiance.size(); ++k) {
+        radiance[k] += (rgb[k] - radiance[k]) * weight;
+        albedo[k] += (sample_albedo[k] - albedo[k]) * weight;
+        normal[k] += (sample_normal[k] - normal[k]) * weight;
     }
     // Early feedback at powers of two, then update every 16 samples.
     display_updated = (samples <= 16 && (samples & (samples - 1)) == 0) || samples % 16 == 0;

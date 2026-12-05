@@ -3,23 +3,20 @@
 */
 #pragma once
 
-#include "Util.hpp"
 #include "Shader.hpp"
 
+// Fullscreen textured quad pass to the default framebuffer.
 class RenderPass {
 public:
-	unsigned int fbo = 0;
 	unsigned int vao = 0;
 	unsigned int vbo = 0;
-	std::vector<unsigned int> colorAttachments;
 	Shader m_shader;
 	int width = 0;
 	int height = 0;
 
-public:
 	~RenderPass();
-	bool BindData(bool finalPass = false);
+	bool BindData();
 	bool ShaderConfig(const char* vertexPath, const char* fragmentPath, const char* geometryPath = nullptr);
 	void Clean();
-	void Draw(const std::vector<unsigned int>& texPassArray);
+	void Draw(unsigned int texture);
 };

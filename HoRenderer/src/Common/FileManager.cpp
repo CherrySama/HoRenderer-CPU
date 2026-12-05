@@ -98,23 +98,12 @@ std::filesystem::path FindProjectRoot(std::filesystem::path start)
 
 }
 
-FileManager* FileManager::instance = nullptr;
-
-FileManager* FileManager::getInstance() {
-    if (instance == nullptr) {
-        instance = new FileManager();
-    }
+const FileManager& FileManager::Instance() {
+    static const FileManager instance;
     return instance;
 }
 
-void FileManager::DestroyInstance() {
-    if (instance != nullptr) {
-        delete instance;
-        instance = nullptr;
-    }
-}
-
-void FileManager::init() {
+FileManager::FileManager() {
     const auto executable_path = GetExecutablePath();
     std::error_code error;
     const auto current_path = std::filesystem::current_path(error);
@@ -138,22 +127,18 @@ void FileManager::init() {
     projectRoot = root.generic_string();
 }
 
-std::string FileManager::getShaderPath(const std::string& filename) {
-    std::filesystem::path shaderPath = std::filesystem::path(projectRoot) / "src" / "Shader" / filename;
-    return shaderPath.generic_string();
+std::string FileManager::getShaderPath(const std::string& filename) const {
+    return (std::filesystem::path(projectRoot) / "src" / "Shader" / filename).generic_string();
 }
 
-std::string FileManager::getTexturePath(const std::string &filename) {
-    std::filesystem::path texturePath = std::filesystem::path(projectRoot) / "assets" / "textures" / filename;
-    return texturePath.generic_string();
+std::string FileManager::getTexturePath(const std::string& filename) const {
+    return (std::filesystem::path(projectRoot) / "assets" / "textures" / filename).generic_string();
 }
 
-std::string FileManager::getModelPath(const std::string &filename) {
-    std::filesystem::path materialPath = std::filesystem::path(projectRoot) / "assets" / "models" / filename;
-    return materialPath.generic_string();
+std::string FileManager::getModelPath(const std::string& filename) const {
+    return (std::filesystem::path(projectRoot) / "assets" / "models" / filename).generic_string();
 }
 
-std::string FileManager::getEnvBGPath(const std::string &filename) {
-    std::filesystem::path materialPath = std::filesystem::path(projectRoot) / "assets" / "scenes" / filename;
-    return materialPath.generic_string();
+std::string FileManager::getEnvBGPath(const std::string& filename) const {
+    return (std::filesystem::path(projectRoot) / "assets" / "scenes" / filename).generic_string();
 }

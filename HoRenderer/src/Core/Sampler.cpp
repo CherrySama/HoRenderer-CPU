@@ -87,15 +87,6 @@ Vector2f Sampler::get_2d_sample() const
     return Vector2f(scrambled_sobol(draw), scrambled_sobol(draw + 1));
 }
 
-Vector3f Sampler::random_unit_vector() const
-{
-    Vector2f sample = get_2d_sample();  
-    float z = sample.x * 2.0f - 1.0f;          
-    float phi = sample.y * 2.0f * PI;           
-    float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
-    return Vector3f(r * std::cos(phi), r * std::sin(phi), z);
-}
-
 Vector3f Sampler::random_unit_2Dvector() const
 {
     Vector2f sample = get_2d_sample();  
@@ -109,36 +100,6 @@ Vector3f Sampler::sample_square() const
     Vector2f sample = get_2d_sample();
     sample = filter->SampleOffset(sample);
     return Vector3f(sample.x, sample.y, 0.0f);
-}
-
-Vector3f Sampler::SampleCosineHemisphere(const Vector3f& normal) const
-{
-    Vector2f sample = get_2d_sample();
-    float cos_theta = std::sqrt(std::max(0.0f, 1.0f - sample.x));
-    float sin_theta = std::sqrt(sample.x);
-    float phi = 2.0f * PI * sample.y;                
-
-    Vector3f local_direction(sin_theta * std::cos(phi),
-                             sin_theta * std::sin(phi),
-                             cos_theta);
-
-    return ToWorld(local_direction, normal);
-}
-
-Vector3f Sampler::SampleUniformHemisphere(const Vector3f& normal) const
-{
-    Vector2f sample = get_2d_sample();
-    
-    // Uniform hemisphere sampling
-    float cos_theta = 1.0f - sample.x;  
-    float sin_theta = std::sqrt(std::max(0.0f, 1.0f - cos_theta * cos_theta));
-    float phi = 2.0f * PI * sample.y;
-
-    Vector3f local_direction(sin_theta * std::cos(phi),
-                             sin_theta * std::sin(phi),
-                             cos_theta);
-
-    return ToWorld(local_direction, normal);
 }
 
 void Sampler::SetCurrentSample(int sample_index)

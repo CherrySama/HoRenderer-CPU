@@ -6,11 +6,6 @@
 #include "Medium.hpp"
 
 
-Integrator::~Integrator()
-{
-    Clean();
-}
-
 void Integrator::RenderImage(Camera &cam, Scene &world, Sampler &sampler, int sample_index)
 {
     sampler.SetCurrentSample(sample_index);
@@ -50,7 +45,7 @@ void Integrator::write_aov(int u, int v, const PixelAov &aov)
 
 void Integrator::write_radiance(int u, int v, const Vector3f &radiance)
 {
-    int offset = v * width * 4 + u * 4;
+    const int offset = (v * width + u) * 3;
 
     auto sanitize_radiance = [](float value) {
         return std::isfinite(value) ? std::max(value, 0.0f) : 0.0f;
@@ -58,7 +53,6 @@ void Integrator::write_radiance(int u, int v, const Vector3f &radiance)
     float_pixels[offset + 0] = sanitize_radiance(radiance.r);
     float_pixels[offset + 1] = sanitize_radiance(radiance.g);
     float_pixels[offset + 2] = sanitize_radiance(radiance.b);
-    float_pixels[offset + 3] = 1.0f;
 }
 
 Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &world, Sampler &sampler, int initial_medium_id,
@@ -558,8 +552,8 @@ void Integrator::Resize(int new_width, int new_height)
     width = new_width;
     height = new_height;
     const size_t pixels = size_t(width) * height;
-    // Value-initialized (zeroed) buffers.
-    float_pixels = std::make_unique<float[]>(pixels * 4);
+    // Value-initialized (zeroed) 3-channel RGB buffers.
+    float_pixels = std::make_unique<float[]>(pixels * 3);
     albedo_pixels = std::make_unique<float[]>(pixels * 3);
     normal_pixels = std::make_unique<float[]>(pixels * 3);
 }
@@ -567,10 +561,4 @@ void Integrator::Resize(int new_width, int new_height)
 const float *Integrator::GetFloatPixels() const 
 {
     return float_pixels.get();    
-}
-
-void Integrator::Clean()
-{
-    // delete[] pixels;
-    float_pixels.reset();
 }

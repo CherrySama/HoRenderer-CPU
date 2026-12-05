@@ -6,6 +6,7 @@
 #include "Util.hpp"
 #include "Shape.hpp"
 #include "Scene.hpp"
+#include "Texture.hpp"
 // 1. Sample function: based on shading point information,
 // sample light source direction and calculate expected radiance
 // 2. Evaluate function: based on light source intersection information,

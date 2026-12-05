@@ -4,29 +4,17 @@
 #pragma once
 
 #include <string>
-#include <unordered_map>
 
 class FileManager {
-private:
-    FileManager() = default;
-
-    // Singleton Pattern
-    static FileManager* instance;
-    
-    std::string projectRoot;
-    std::unordered_map<std::string, std::string> pathCache;
-    
-
 public:
-    static FileManager *getInstance();
-    static void DestroyInstance();
-    
-    // Initialization Path
-    void init();
-    
-    // Get paths to different types of resources
-    std::string getShaderPath(const std::string &filename);
-    std::string getTexturePath(const std::string &filename);
-    std::string getModelPath(const std::string &filename);
-    std::string getEnvBGPath(const std::string &filename);
+    static const FileManager& Instance();
+
+    std::string getShaderPath(const std::string& filename) const;
+    std::string getTexturePath(const std::string& filename) const;
+    std::string getModelPath(const std::string& filename) const;
+    std::string getEnvBGPath(const std::string& filename) const;
+
+private:
+    FileManager();
+    std::string projectRoot;
 };

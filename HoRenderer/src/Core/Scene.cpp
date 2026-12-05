@@ -6,6 +6,7 @@
 #include "Embree.hpp"
 #include "Light.hpp"
 #include "Sampler.hpp"
+#include <queue>
 
 namespace {
 
@@ -506,24 +507,6 @@ Vector3f Scene::EvaluateEnvLight(const Ray &ray, float &pdf) const
     }
     pdf = 0.0f;
     return Vector3f(0.05f, 0.05f, 0.05f); // default env light color
-}
-
-// Get the medium ID where the ray is currently located
-int Scene::GetCurrentMediumId(const Ray &, const Hit_Payload *last_hit) const
-{
-    // TODO: Judging by scene geometry and medium boundaries
-    
-    // If there is the last intersection information,
-    // determine the medium conversion based on the surface normal
-    if (last_hit) {
-        if (last_hit->front_face) {
-            return last_hit->interior_medium_id;
-        } else {
-            return last_hit->exterior_medium_id;
-        }
-    }
-
-    return -1;
 }
 
 // Update the medium ID

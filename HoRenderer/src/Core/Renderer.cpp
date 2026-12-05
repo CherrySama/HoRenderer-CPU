@@ -3,6 +3,7 @@
 */
 #include "Renderer.hpp"
 #include "ProgressiveImage.hpp"
+#include "../Common/FileManager.hpp"
 
 
 Renderer::Renderer(RenderSetup setup)
@@ -32,10 +33,7 @@ Renderer::Renderer(RenderSetup setup)
         std::cout << "HiDPI display: rendering at " << width << "x" << height << " pixels" << std::endl;
     }
 
-    FileManager* fm = FileManager::getInstance();
-    bool pipeline_ready = PipelineConfiguration(fm);
-    FileManager::DestroyInstance();
-    if (!pipeline_ready) {
+    if (!PipelineConfiguration()) {
         CleanupOpenGLResources();
         glfwDestroyWindow(window);
         window = nullptr;
@@ -105,20 +103,15 @@ bool Renderer::WindowInit()
 	return true;
 }
 
-bool Renderer::PipelineConfiguration(FileManager *fm)
+bool Renderer::PipelineConfiguration()
 {
-	if (fm == nullptr)
-	{
-		std::cout << "fm is null ptr" << std::endl;
-		return false;
-	}
-    fm->init();
+    const auto& fm = FileManager::Instance();
     // On macOS Retina displays, the default framebuffer can be larger than
     // the logical window size used by the renderer's image buffers.
-    glfwGetFramebufferSize(window, &pass3.width, &pass3.height);
-    if (!pass3.ShaderConfig(fm->getShaderPath("VertexShader.vert").c_str(),
-                            fm->getShaderPath("OutputShader.frag").c_str()) ||
-        !pass3.BindData(true)) {
+    glfwGetFramebufferSize(window, &displayPass.width, &displayPass.height);
+    if (!displayPass.ShaderConfig(fm.getShaderPath("VertexShader.vert").c_str(),
+                                  fm.getShaderPath("OutputShader.frag").c_str()) ||
+        !displayPass.BindData()) {
         return false;
     }
 
@@ -144,8 +137,8 @@ void Renderer::Run() {
             glBindTexture(GL_TEXTURE_2D, nowFrame);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_FLOAT, image.DisplayPixels());
         }
-        glfwGetFramebufferSize(window, &pass3.width, &pass3.height);
-        pass3.Draw({nowFrame});
+        glfwGetFramebufferSize(window, &displayPass.width, &displayPass.height);
+        displayPass.Draw(nowFrame);
 
         glfwSwapBuffers(window);
 
@@ -165,7 +158,7 @@ void Renderer::CleanupOpenGLResources()
         glDeleteTextures(1, &nowFrame);
         nowFrame = 0;
     }
-    pass3.Clean();
+    displayPass.Clean();
 }
 
 GLuint CreateTextureRGB32F(int w, int h)
@@ -173,7 +166,7 @@ GLuint CreateTextureRGB32F(int w, int h)
     GLuint renderTexture = 0;
     glGenTextures(1, &renderTexture);
     glBindTexture(GL_TEXTURE_2D, renderTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, w, h, 0, GL_RGB, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);

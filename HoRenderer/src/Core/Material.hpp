@@ -68,6 +68,8 @@ public:
     virtual bool SupportsTransmission() const { return false; }
     virtual bool IsThinWalled() const { return false; }
     virtual float Opacity(const Vector2f&) const { return 1.0f; }
+    // True if Opacity can be below one anywhere on the surface.
+    virtual bool HasCutout() const { return false; }
     // Closed transmissive materials can provide an implicit homogeneous interior.
     // Explicit scene medium bindings take precedence. A null interior is vacuum.
     virtual bool OwnsInteriorMedium() const { return false; }

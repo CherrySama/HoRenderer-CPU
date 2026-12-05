@@ -2,7 +2,8 @@
     Created by Yinghao He on 2025-05-18
 */
 #include "Scene.hpp"
-#include "BVH.hpp"
+#include "Shape.hpp"
+#include "Embree.hpp"
 #include "Light.hpp"
 #include "Sampler.hpp"
 
@@ -135,8 +136,8 @@ float AliasTable2D::Pdf(int x, int y) const
 
 void Scene::Clean()
 {
+    ReleaseEmbree();
     hit_objects.clear();
-    bvh_tree.reset();
     lights.clear();
     media.clear();
     environment_light.reset();
@@ -184,10 +185,136 @@ const std::shared_ptr<Medium>& Scene::GetMedium(int medium_id) const
     return vacuum;
 }
 
+namespace {
+
+// Query contexts extend Embree's context; callbacks recover them by casting.
+struct IntersectContext {
+    RTCRayQueryContext base;
+    Hit_Payload user_hit;                       // payload of the accepted user-geometry hit
+    unsigned int user_geometry = RTC_INVALID_GEOMETRY_ID;
+};
+
+struct OcclusionContext {
+    RTCRayQueryContext base;
+    const Hittable* ignore = nullptr;
+};
+
+Ray RayFromEmbree(const RTCRay& ray)
+{
+    return Ray(Vector3f(ray.org_x, ray.org_y, ray.org_z), Vector3f(ray.dir_x, ray.dir_y, ray.dir_z));
+}
+
+RTCRay EmbreeRay(const Ray& r, Vector2f t_interval)
+{
+    RTCRay ray{};
+    ray.org_x = r.origin().x;
+    ray.org_y = r.origin().y;
+    ray.org_z = r.origin().z;
+    ray.dir_x = r.direction().x;
+    ray.dir_y = r.direction().y;
+    ray.dir_z = r.direction().z;
+    ray.tnear = t_interval.x;
+    ray.tfar = t_interval.y;
+    ray.mask = 0xFFFFFFFF;
+    return ray;
+}
+
+void UserBounds(const RTCBoundsFunctionArguments* args)
+{
+    const AABB box = static_cast<const Hittable*>(args->geometryUserPtr)->getBoundingBox();
+    args->bounds_o->lower_x = box.min().x;
+    args->bounds_o->lower_y = box.min().y;
+    args->bounds_o->lower_z = box.min().z;
+    args->bounds_o->upper_x = box.max().x;
+    args->bounds_o->upper_y = box.max().y;
+    args->bounds_o->upper_z = box.max().z;
+}
+
+// Analytic shapes keep their own isHit; Embree only orders the candidates.
+void UserIntersect(const RTCIntersectFunctionNArguments* args)
+{
+    if (args->N != 1 || !args->valid[0]) return;
+    auto* context = reinterpret_cast<IntersectContext*>(args->context);
+    auto* rayhit = reinterpret_cast<RTCRayHit*>(args->rayhit);
+    Hit_Payload hit;
+    const auto* object = static_cast<const Hittable*>(args->geometryUserPtr);
+    if (!object->isHit(RayFromEmbree(rayhit->ray), Vector2f(rayhit->ray.tnear, rayhit->ray.tfar), hit))
+        return;
+    rayhit->ray.tfar = hit.t;
+    rayhit->hit.Ng_x = hit.geometric_normal.x;
+    rayhit->hit.Ng_y = hit.geometric_normal.y;
+    rayhit->hit.Ng_z = hit.geometric_normal.z;
+    rayhit->hit.u = hit.uv.x;
+    rayhit->hit.v = hit.uv.y;
+    rayhit->hit.primID = args->primID;
+    rayhit->hit.geomID = args->geomID;
+    rayhit->hit.instID[0] = args->context->instID[0];
+    context->user_hit = hit;
+    context->user_geometry = args->geomID;
+}
+
+void UserOccluded(const RTCOccludedFunctionNArguments* args)
+{
+    if (args->N != 1 || !args->valid[0]) return;
+    const auto* context = reinterpret_cast<const OcclusionContext*>(args->context);
+    const auto* object = static_cast<const Hittable*>(args->geometryUserPtr);
+    if (object == context->ignore) return;
+    auto* ray = reinterpret_cast<RTCRay*>(args->ray);
+    Hit_Payload hit;
+    if (object->isHit(RayFromEmbree(*ray), Vector2f(ray->tnear, ray->tfar), hit))
+        ray->tfar = -Infinity;
+}
+
+} // namespace
+
+void Scene::ReleaseEmbree()
+{
+    if (embree_scene) rtcReleaseScene(embree_scene);
+    if (embree_device) rtcReleaseDevice(embree_device);
+    embree_scene = nullptr;
+    embree_device = nullptr;
+    geometry_objects.clear();
+    geometry_meshes.clear();
+    only_opaque_surfaces = false;
+}
+
 void Scene::BuildBVH()
 {
-    if (!hit_objects.empty()) 
-        bvh_tree = std::make_shared<BVHnode>(hit_objects, 0, hit_objects.size());
+    ReleaseEmbree();
+    embree_device = AcquireEmbreeDevice();
+    embree_scene = rtcNewScene(embree_device);
+    if (!embree_scene) throw std::runtime_error("Failed to create the Embree scene");
+    only_opaque_surfaces = true;
+
+    for (const auto& object : hit_objects) {
+        RTCGeometry geometry;
+        const Mesh* mesh = dynamic_cast<const Mesh*>(object.get());
+        if (mesh) {
+            // The same committed triangle geometry, attached to this scene too.
+            geometry = mesh->GetEmbreeGeometry();
+            rtcRetainGeometry(geometry);
+        } else {
+            geometry = rtcNewGeometry(embree_device, RTC_GEOMETRY_TYPE_USER);
+            rtcSetGeometryUserPrimitiveCount(geometry, 1);
+            rtcSetGeometryUserData(geometry, object.get());
+            rtcSetGeometryBoundsFunction(geometry, UserBounds, nullptr);
+            rtcSetGeometryIntersectFunction(geometry, UserIntersect);
+            rtcSetGeometryOccludedFunction(geometry, UserOccluded);
+        }
+        if (!mesh) rtcCommitGeometry(geometry);
+        const unsigned int id = rtcAttachGeometry(embree_scene, geometry);
+        rtcReleaseGeometry(geometry);
+        if (geometry_objects.size() <= id) {
+            geometry_objects.resize(id + 1, nullptr);
+            geometry_meshes.resize(id + 1, nullptr);
+        }
+        geometry_objects[id] = object.get();
+        geometry_meshes[id] = mesh;
+        only_opaque_surfaces = only_opaque_surfaces && !object->HasNonOpaqueSurfaces();
+    }
+    rtcCommitScene(embree_scene);
+    if (rtcGetDeviceError(embree_device) != RTC_ERROR_NONE)
+        throw std::runtime_error("Failed to build the Embree scene");
 }
 
 void Scene::BuildLightTable()
@@ -206,9 +333,31 @@ void Scene::BuildLightTable()
 
 bool Scene::isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const
 {
-    // If we have a BVH tree, then use BVH acceleration
-    if (bvh_tree) {
-        return bvh_tree->isHit(r, t_interval, rec);
+    if (embree_scene) {
+        IntersectContext context;
+        rtcInitRayQueryContext(&context.base);
+        RTCIntersectArguments args;
+        rtcInitIntersectArguments(&args);
+        args.context = &context.base;
+
+        RTCRayHit rayhit{};
+        rayhit.ray = EmbreeRay(r, t_interval);
+        rayhit.hit.geomID = RTC_INVALID_GEOMETRY_ID;
+        rayhit.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
+        rtcIntersect1(embree_scene, &rayhit, &args);
+        if (rayhit.hit.geomID == RTC_INVALID_GEOMETRY_ID)
+            return false;
+
+        const unsigned int top = rayhit.hit.geomID;
+        if (const Mesh* mesh = geometry_meshes[top]) {
+            mesh->FillHit(r, rayhit.ray.tfar, rayhit.hit.primID, rayhit.hit.u, rayhit.hit.v,
+                          Vector3f(rayhit.hit.Ng_x, rayhit.hit.Ng_y, rayhit.hit.Ng_z), rec);
+        } else if (context.user_geometry == top) {
+            rec = context.user_hit; // the last accepted user hit is the closest one
+        } else {
+            return geometry_objects[top]->isHit(r, t_interval, rec); // not expected; stay correct
+        }
+        return true;
     }
     
     Hit_Payload temp_rec;
@@ -225,6 +374,19 @@ bool Scene::isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const
     }
 
     return isHit;
+}
+
+bool Scene::Occluded(const Ray &r, Vector2f t_interval, const Hittable* ignore) const
+{
+    OcclusionContext context;
+    rtcInitRayQueryContext(&context.base);
+    context.ignore = ignore;
+    RTCOccludedArguments args;
+    rtcInitOccludedArguments(&args);
+    args.context = &context.base;
+    RTCRay ray = EmbreeRay(r, t_interval);
+    rtcOccluded1(embree_scene, &ray, &args);
+    return ray.tfar < 0.0f;
 }
 
 AABB Scene::getBoundingBox() const

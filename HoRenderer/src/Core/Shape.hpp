@@ -27,6 +27,7 @@ public:
     AABB getBoundingBox() const override {
         return bbox;
     }
+    bool HasNonOpaqueSurfaces() const override;
     Vector2f getSphereUV(const Vector3f &hit_point) const;
     Vector3f getCenter() const { return center; }
     float getRadius() const { return radius; }
@@ -79,6 +80,8 @@ public:
         return bbox;
     }
 
+    bool HasNonOpaqueSurfaces() const override;
+
     Vector3f get_u() const {return u;}
     Vector3f get_v() const {return v;}
     Vector3f get_Q() const {return Q;}
@@ -109,6 +112,7 @@ public:
     AABB getBoundingBox() const override {
         return bbox;
     }
+    bool HasNonOpaqueSurfaces() const override;
 
 private:
     Vector3f center;     // The center point of the cuboid
@@ -145,6 +149,13 @@ public:
     bool isHit(const Ray& r, Vector2f t_interval, Hit_Payload& rec) const override;
     bool Contains(const Vector3f& point) const;
     AABB getBoundingBox() const override { return bbox; }
+    bool HasNonOpaqueSurfaces() const override;
+    // Shading data for an intersection found by Embree (own or scene-level query).
+    void FillHit(const Ray& r, float t, unsigned int triangle, float u, float v,
+                 Vector3f geometric_normal, Hit_Payload& rec) const;
+    // The mesh's triangle geometry; the top-level Scene attaches it as well
+    // (shared buffers), while the mesh's own scene serves object-local queries.
+    RTCGeometry GetEmbreeGeometry() const { return embree_geometry; }
 
 private:
     void CommitEmbree();

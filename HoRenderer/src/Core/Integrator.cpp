@@ -491,6 +491,20 @@ Vector3f Integrator::CalculateShadowTransmittance(const Ray &shadow_ray,
     int medium_id = initial_medium_id;
     const Medium* medium = initial_medium ? initial_medium : world.GetMedium(medium_id).get();
 
+    // Outside media, with every surface opaque, the loop below can only return
+    // 0 or 1 and never changes medium: reduce it to a single occlusion query.
+    if (!medium && world.HasOnlyOpaqueSurfaces()) {
+        float t_light = Infinity;
+        if (target_light_shape) {
+            Hit_Payload light_hit;
+            if (!target_light_shape->isHit(shadow_ray, Vector2f(Epsilon, Infinity), light_hit))
+                return Vector3f(0.0f);
+            t_light = light_hit.t;
+        }
+        return world.Occluded(shadow_ray, Vector2f(Epsilon, t_light), target_light_shape) ? Vector3f(0.0f)
+                                                                                           : Vector3f(1.0f);
+    }
+
     for (int bounce = 0; bounce < 32; bounce++) {
         Hit_Payload hit;
         bool hit_surface = world.isHit(current_ray, Vector2f(Epsilon, Infinity), hit);

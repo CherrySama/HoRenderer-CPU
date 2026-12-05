@@ -8,6 +8,8 @@
 #include "Subsurface.hpp"
 #include "LayeredDielectric.hpp"
 #include "FilmFresnel.hpp"
+#include <array>
+#include <atomic>
 #include <limits>
 
 namespace {
@@ -521,8 +523,13 @@ struct ShadingPoint {
 };
 }
 
+namespace {
+std::atomic<uint64_t> next_variant_cache_id{1};
+}
+
 OpenPBR::OpenPBR(const OpenPBRParameters& input)
-    : parameters(Validate(input)),
+    : variant_cache_id(next_variant_cache_id.fetch_add(1, std::memory_order_relaxed)),
+      parameters(Validate(input)),
       base((HasCoatMixture(parameters) || parameters.HasVaryingBaseOptics())
                ? 0.0f
                : BaseRoughness(parameters.specular_roughness.value, parameters.coat_roughness.value,
@@ -757,10 +764,27 @@ std::shared_ptr<Material> OpenPBR::InMedium(float exterior_ior) const
 {
     if (exterior_ior == parameters.exterior_ior)
         return nullptr;
+    // Per-thread cache in front of the shared, locked table: paths inside a
+    // medium query this on every hit, and the lock was contended.
+    struct CachedVariant {
+        uint64_t owner = 0;
+        float exterior_ior = 0.0f;
+        std::shared_ptr<Material> material;
+    };
+    static thread_local std::array<CachedVariant, 8> cache;
+    static thread_local size_t next_slot = 0;
+    for (const auto& entry : cache)
+        if (entry.owner == variant_cache_id && entry.exterior_ior == exterior_ior)
+            return entry.material;
+
     std::lock_guard<std::mutex> lock(medium_variants_mutex);
+    auto remember = [&](std::shared_ptr<Material> material) {
+        cache[next_slot++ % cache.size()] = {variant_cache_id, exterior_ior, material};
+        return material;
+    };
     auto found = medium_variants.find(exterior_ior);
     if (found != medium_variants.end())
-        return found->second;
+        return remember(found->second);
     auto p = parameters;
     p.exterior_ior = exterior_ior;
     auto material = std::make_shared<OpenPBR>(p);
@@ -768,7 +792,7 @@ std::shared_ptr<Material> OpenPBR::InMedium(float exterior_ior) const
     if (medium_variants.size() >= 16)
         medium_variants.erase(medium_variants.begin());
     medium_variants.emplace(exterior_ior, material);
-    return material;
+    return remember(material);
 }
 
 float OpenPBR::Opacity(const Vector2f& uv) const

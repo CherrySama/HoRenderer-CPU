@@ -2,6 +2,8 @@
     Created by Yinghao He on 2025-05-18
 */
 #include "Shape.hpp"
+#include "Embree.hpp"
+#include "Material.hpp"
 
 namespace {
 
@@ -307,8 +309,7 @@ Mesh::Mesh(MeshData data, const MeshMaterialBindings& bindings, const Transform&
     // All input/binding validation precedes allocation. Construction failure must
     // release handles too: C++ does not invoke ~Mesh for a failed constructor.
     try {
-        embree_device = rtcNewDevice(nullptr);
-        if (!embree_device) throw std::runtime_error("Failed to create Embree device");
+        embree_device = AcquireEmbreeDevice();
         CommitEmbree();
     } catch (...) {
         ReleaseEmbree();
@@ -527,11 +528,18 @@ bool Mesh::isHit(const Ray& r, Vector2f t_interval, Hit_Payload& rec) const
     if (rayhit.hit.geomID == RTC_INVALID_GEOMETRY_ID) 
         return false;
 
-    rec.t = rayhit.ray.tfar;
+    FillHit(r, rayhit.ray.tfar, rayhit.hit.primID, rayhit.hit.u, rayhit.hit.v,
+            Vector3f(rayhit.hit.Ng_x, rayhit.hit.Ng_y, rayhit.hit.Ng_z), rec);
+    return true;
+}
+
+void Mesh::FillHit(const Ray& r, float t, unsigned int triangle, float u, float v,
+                   Vector3f geometric_normal, Hit_Payload& rec) const
+{
+    rec.t = t;
     rec.p = r.at(rec.t);
-    Vector3f geometric_normal(rayhit.hit.Ng_x, rayhit.hit.Ng_y, rayhit.hit.Ng_z);
     const float geometric_length = glm::length(geometric_normal);
-    Vector3f interpolated_normal = InterpolateNormal(rayhit.hit.primID, rayhit.hit.u, rayhit.hit.v);
+    Vector3f interpolated_normal = InterpolateNormal(triangle, u, v);
     if (geometric_length > Epsilon) {
         geometric_normal /= geometric_length;
     } else {
@@ -540,21 +548,19 @@ bool Mesh::isHit(const Ray& r, Vector2f t_interval, Hit_Payload& rec) const
     rec.set_face_normals(r, geometric_normal, interpolated_normal);
     Vector3f tangent;
     Vector3f bitangent;
-    ComputeTangentFrame(rayhit.hit.primID, tangent, bitangent);
+    ComputeTangentFrame(triangle, tangent, bitangent);
     SetHitTangentFrame(rec, geometric_normal, tangent, bitangent);
 
     if (!texcoords.empty()) {
-        rec.uv = InterpolateTexCoord(rayhit.hit.primID, rayhit.hit.u, rayhit.hit.v);
+        rec.uv = InterpolateTexCoord(triangle, u, v);
     } else {
-        rec.uv = Vector2f(rayhit.hit.u, rayhit.hit.v);
+        rec.uv = Vector2f(u, v);
     }
 
-    rec.mat = materials[triangle_material_slots[rayhit.hit.primID]].get();
+    rec.mat = materials[triangle_material_slots[triangle]].get();
     rec.hit_object = this;
     rec.interior_medium_id = interior_id;
     rec.exterior_medium_id = exterior_id;
-
-    return true;
 }
 
 bool Mesh::Contains(const Vector3f& point) const
@@ -663,4 +669,18 @@ bool LiquidContainer::isHit(const Ray& r, Vector2f t_interval, Hit_Payload& rec)
     }
 
     return hit_anything;
+}
+
+bool Sphere::HasNonOpaqueSurfaces() const { return !mat || mat->HasCutout(); }
+bool Quad::HasNonOpaqueSurfaces() const { return !mat || mat->HasCutout(); }
+bool Box::HasNonOpaqueSurfaces() const { return !mat || mat->HasCutout(); }
+
+bool Mesh::HasNonOpaqueSurfaces() const
+{
+    // Only slots referenced by triangles matter; unused slots may be unbound.
+    std::vector<bool> used(materials.size(), false);
+    for (size_t slot : triangle_material_slots) used[slot] = true;
+    for (size_t i = 0; i < materials.size(); ++i)
+        if (used[i] && (!materials[i] || materials[i]->HasCutout())) return true;
+    return false;
 }

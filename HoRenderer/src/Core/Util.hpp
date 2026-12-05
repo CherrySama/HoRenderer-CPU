@@ -68,7 +68,6 @@ class IsotropicPhase;
 class HenyeyGreensteinPhase;
 
 class AABB;
-class BVHnode;
 class Filter;
 class UniformFilter;
 class GaussianFilter;

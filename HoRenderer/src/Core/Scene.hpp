@@ -46,6 +46,8 @@ public:
     Scene() {}
     Scene(std::shared_ptr<Hittable> object) { Add(std::move(object)); }
     ~Scene() { Clean(); }
+    Scene(const Scene&) = delete;
+    Scene& operator=(const Scene&) = delete;
 
     void Clean();
     void Add(std::shared_ptr<Hittable> object);
@@ -56,10 +58,17 @@ public:
     const std::vector<std::shared_ptr<Light>> &GetLights() const;
     const std::shared_ptr<Medium>& GetMedium(int medium_id) const;
 
+    // Builds the scene-level Embree acceleration structure: meshes are
+    // shared, analytic shapes become user geometry. Call after adding objects.
     void BuildBVH();
     // Caches light powers and shapes for sampling; call after all lights are added.
     void BuildLightTable();
     bool isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const override;
+    // Any-hit query on (t_interval.x, t_interval.y]; `ignore` is skipped (e.g. the target light).
+    bool Occluded(const Ray &r, Vector2f t_interval, const Hittable* ignore = nullptr) const;
+    // True if every surface is opaque to shadow rays (no cutouts, no material-free
+    // medium boundaries), so shadow rays outside media reduce to an occlusion test.
+    bool HasOnlyOpaqueSurfaces() const { return embree_scene && only_opaque_surfaces; }
     AABB getBoundingBox() const override;
 
     Vector3f SampleLights(const Ray &r_in, const Hit_Payload &rec, Vector3f &light_direction, float &pdf, Sampler &sampler, const Hittable*& sampled_light_shape) const;
@@ -72,8 +81,15 @@ public:
     int UpdateMediumId(const Ray &ray, const Hit_Payload &hit, int current_medium_id) const;
     
 private:
+    void ReleaseEmbree();
+
     std::vector<std::shared_ptr<Hittable>> hit_objects;
-    std::shared_ptr<BVHnode> bvh_tree;
+    // Scene-level Embree scene; geometry IDs index the tables below.
+    RTCDevice embree_device = nullptr;
+    RTCScene embree_scene = nullptr;
+    std::vector<const Hittable*> geometry_objects;
+    std::vector<const Mesh*> geometry_meshes; // null for user geometry
+    bool only_opaque_surfaces = false;
     std::vector<std::shared_ptr<Light>> lights;
     std::vector<std::shared_ptr<Medium>> media;
     std::shared_ptr<InfiniteAreaLight> environment_light = nullptr;

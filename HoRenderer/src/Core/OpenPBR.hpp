@@ -153,6 +153,10 @@ public:
     std::shared_ptr<Material> InMedium(float exterior_ior) const override;
     bool IsThinWalled() const override { return parameters.geometry_thin_walled; }
     float Opacity(const Vector2f& uv) const override;
+    bool HasCutout() const override
+    {
+        return parameters.geometry_opacity.value < 1.0f || bool(parameters.geometry_opacity.texture);
+    }
     MaterialAov Aov(const Hit_Payload& hit) const override;
     bool IsEmit() const override { return parameters.emission_luminance.value > 0.0f; }
     Vector3f Emit(const Ray&, const Hit_Payload&, float u, float v) const override;
@@ -168,6 +172,8 @@ public:
 
 private:
     Vector3f EvaluateDelta(const Ray&, const Hit_Payload&, const Vector3f&, float&) const;
+    // Unique per instance (never reused), keys the per-thread variant cache.
+    const uint64_t variant_cache_id;
     std::array<std::shared_ptr<OpenPBR>, 2> coat_components;
     OpenPBRParameters parameters;
     SurfaceLobes::GGXRoughnessTable base;

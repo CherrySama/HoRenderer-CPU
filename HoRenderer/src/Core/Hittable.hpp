@@ -42,4 +42,7 @@ public:
     virtual ~Hittable() = default;
     virtual bool isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const = 0;
     virtual AABB getBoundingBox() const = 0;
+    // True if a shadow ray could pass through some surface of this object:
+    // a material-free medium boundary or a cutout (opacity < 1). Conservative.
+    virtual bool HasNonOpaqueSurfaces() const { return true; }
 };

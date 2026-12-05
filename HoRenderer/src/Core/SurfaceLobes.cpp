@@ -1,8 +1,8 @@
 /*
     Created by Yinghao He on 2026-10-25
 */
-// EON and LTC fuzz adapted from MaterialX (Apache-2.0); see
-// third_party/MaterialX-NOTICE.md. GGX quadrature and sampling are local code.
+// EON and LTC fuzz adapted from MaterialX (Apache-2.0); see root LICENSE.
+// GGX quadrature and sampling are local code.
 #include "SurfaceLobes.hpp"
 #include "FilmFresnel.hpp"
 #include <bit>

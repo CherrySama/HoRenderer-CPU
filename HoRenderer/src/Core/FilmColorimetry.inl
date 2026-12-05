@@ -1,8 +1,8 @@
 /*
     Created by Yinghao He on 2026-10-25
 */
-// CIE 1931 2-degree observer and D65 from pbrt-v4 (Apache-2.0).
-// See third_party/PBRT-NOTICE.md. Converted to linear-sRGB response per
+// CIE 1931 2-degree observer and D65 from pbrt-v4 (Apache-2.0); see root LICENSE.
+// Converted to linear-sRGB response per
 // micrometer, 360--830 nm in 5 nm steps. Each response integrates to one.
 constexpr double FilmRGBResponse[95][3] = {
     {0.000497675627641, -0.000412090190252, 0.0028560473825},

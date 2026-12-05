@@ -13,6 +13,8 @@ public:
     // Returns a non-negative scalar density in world space.
     virtual float Density(const Vector3f& world_position) const = 0;
     virtual float MaxDensity() const = 0;
+    // Conservative upper bound on Density(p) for all p inside `box`.
+    virtual float MaxDensityInBox(const AABB& box) const { return MaxDensity(); }
     virtual const AABB& Bounds() const = 0;
 };
 
@@ -56,6 +58,7 @@ public:
 
     float Density(const Vector3f& world_position) const override;
     float MaxDensity() const override { return max_density; }
+    float MaxDensityInBox(const AABB& box) const override;
     const AABB& Bounds() const override { return bounds; }
     const Vector3i& Resolution() const { return resolution; }
 
@@ -64,6 +67,8 @@ private:
 
 private:
     AABB bounds;
+    Vector3f bounds_min;
+    Vector3f world_to_grid;
     Vector3i resolution;
     std::vector<float> densities;
     float max_density;

@@ -11,6 +11,8 @@ using Matrix4d = glm::dmat4;
 struct VdbDensityField::Data {
     std::unique_ptr<GridDensityField> index_field;
     Matrix4d world_to_index;
+    glm::mat3 world_to_index_linear;
+    Vector3f world_to_index_translation;
     AABB world_bounds;
 };
 
@@ -86,6 +88,8 @@ VdbDensityField::VdbDensityField(const std::string& filename,
         throw std::invalid_argument("VDB instance transform must be affine and invertible");
     }
     data->world_to_index = glm::inverse(index_to_world);
+    data->world_to_index_linear = glm::mat3(data->world_to_index);
+    data->world_to_index_translation = Vector3f(data->world_to_index[3]);
     Vector3f world_min(Infinity), world_max(-Infinity);
     for (int corner = 0; corner < 8; ++corner) {
         const Vector4d index((corner & 1) ? upper.x : lower.x,
@@ -119,9 +123,26 @@ VdbDensityField::~VdbDensityField() = default;
 
 float VdbDensityField::Density(const Vector3f& world_position) const
 {
-    const Vector3f index(data->world_to_index * Vector4d(world_position, 1.0));
+    const Vector3f index = data->world_to_index_linear * world_position + data->world_to_index_translation;
     return data->index_field->Density(index);
 }
 
 float VdbDensityField::MaxDensity() const { return data->index_field->MaxDensity(); }
+
+float VdbDensityField::MaxDensityInBox(const AABB& box) const
+{
+    Vector3f idx_min(Infinity), idx_max(-Infinity);
+    const Vector3f bmin = box.min();
+    const Vector3f bmax = box.max();
+    for (int corner = 0; corner < 8; ++corner) {
+        const Vector4d p((corner & 1) ? bmax.x : bmin.x,
+                         (corner & 2) ? bmax.y : bmin.y,
+                         (corner & 4) ? bmax.z : bmin.z, 1.0);
+        const Vector3f idx(data->world_to_index * p);
+        idx_min = glm::min(idx_min, idx);
+        idx_max = glm::max(idx_max, idx);
+    }
+    return data->index_field->MaxDensityInBox(AABB(idx_min, idx_max));
+}
+
 const AABB& VdbDensityField::Bounds() const { return data->world_bounds; }

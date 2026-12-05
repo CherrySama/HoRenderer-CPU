@@ -16,6 +16,7 @@ public:
 
     float Density(const Vector3f& world_position) const override;
     float MaxDensity() const override;
+    float MaxDensityInBox(const AABB& box) const override;
     const AABB& Bounds() const override;
 
 private:

@@ -79,6 +79,7 @@ public:
 private:
     float LookupDensity(const Vector3f& p) const;
     bool IntersectDensityBounds(const Ray& ray, float max_t, Vector2f& interval) const;
+    void BuildMajorantGrid(float max_sigma_t);
 
 private:
     std::shared_ptr<DensityField> density_field;
@@ -87,4 +88,11 @@ private:
     Vector3f sigma_t_base;
     std::shared_ptr<PhaseFunction> phase_function;
     float majorant;
+
+    // Coarse 3D grid of conservative per-cell extinction majorants for DDA tracking.
+    Vector3i macro_res{0};
+    Vector3d macro_min{0.0};
+    Vector3d macro_cell_size{1.0};
+    Vector3d macro_inv_cell_size{0.0};
+    std::vector<float> macro_majorants;
 };

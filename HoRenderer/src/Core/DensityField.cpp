@@ -73,6 +73,8 @@ GridDensityField::GridDensityField(const AABB& bounds,
                                    const Vector3i& resolution,
                                    std::vector<float> densities)
     : bounds(bounds),
+      bounds_min(bounds.min()),
+      world_to_grid(Vector3f(resolution.x - 1, resolution.y - 1, resolution.z - 1) / (bounds.max() - bounds.min())),
       resolution(resolution),
       densities(std::move(densities)),
       max_density(0.0f)
@@ -102,16 +104,42 @@ size_t GridDensityField::Index(int x, int y, int z) const
                 static_cast<size_t>(resolution.y) * static_cast<size_t>(z));
 }
 
+float GridDensityField::MaxDensityInBox(const AABB& box) const
+{
+    const Vector3f bmin = bounds.min();
+    const Vector3f bmax = bounds.max();
+    if (box.max().x < bmin.x || box.min().x > bmax.x ||
+        box.max().y < bmin.y || box.min().y > bmax.y ||
+        box.max().z < bmin.z || box.min().z > bmax.z) {
+        return 0.0f;
+    }
+    // Include a 1-voxel safety halo so trilinear interpolation and float rounding
+    // can never exceed the returned bound anywhere inside `box`.
+    const Vector3f lo_f = (box.min() - bounds_min) * world_to_grid;
+    const Vector3f hi_f = (box.max() - bounds_min) * world_to_grid;
+    const Vector3i lo(std::clamp(int(std::floor(lo_f.x)) - 1, 0, resolution.x - 1),
+                      std::clamp(int(std::floor(lo_f.y)) - 1, 0, resolution.y - 1),
+                      std::clamp(int(std::floor(lo_f.z)) - 1, 0, resolution.z - 1));
+    const Vector3i hi(std::clamp(int(std::ceil(hi_f.x)) + 1, 0, resolution.x - 1),
+                      std::clamp(int(std::ceil(hi_f.y)) + 1, 0, resolution.y - 1),
+                      std::clamp(int(std::ceil(hi_f.z)) + 1, 0, resolution.z - 1));
+    float peak = 0.0f;
+    for (int z = lo.z; z <= hi.z; ++z)
+        for (int y = lo.y; y <= hi.y; ++y) {
+            const size_t row = Index(0, y, z);
+            for (int x = lo.x; x <= hi.x; ++x)
+                peak = std::max(peak, densities[row + size_t(x)]);
+        }
+    return peak;
+}
+
 float GridDensityField::Density(const Vector3f& world_position) const
 {
     if (!Contains(bounds, world_position)) {
         return 0.0f;
     }
 
-    const Vector3f extent = bounds.max() - bounds.min();
-    const Vector3f normalized = (world_position - bounds.min()) / extent;
-    const Vector3f grid_position = normalized *
-        Vector3f(resolution.x - 1, resolution.y - 1, resolution.z - 1);
+    const Vector3f grid_position = (world_position - bounds_min) * world_to_grid;
     const Vector3i lower(glm::floor(grid_position));
     const Vector3i upper(std::min(lower.x + 1, resolution.x - 1),
                          std::min(lower.y + 1, resolution.y - 1),

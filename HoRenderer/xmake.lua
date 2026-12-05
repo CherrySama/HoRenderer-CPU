@@ -8,23 +8,8 @@ end
 add_rules("plugin.compile_commands.autoupdate", {outputdir = "../.vscode"})
 set_languages("c++23") 
 
-target("HoRenderer")
-    set_kind("binary")
-    set_symbols("debug")
-    set_strip("all") 
-    add_files("src/*.cpp",
-              "src/Core/*.cpp",
-              "src/Common/*.cpp")
-    
-    add_headerfiles("src/Core/*.hpp",
-                    "src/Common/*.hpp",
-                    "src/Common/*.h")
-
-    after_build(function (target)
-        os.cp("Shader/*.vert", target:targetdir())
-        os.cp("Shader/*.frag", target:targetdir())
-    end)
-
+-- Packages, OIDN, OpenMP and platform settings shared by every target.
+local function add_renderer_dependencies()
     add_packages("glfw", "glad", "glm", "embree", "nlohmann_json", "tinyobjloader", "openvdb")
     if is_plat("macosx") then
         local oidn = os.getenv("OIDN_ROOT") or (is_arch("arm64") and "/opt/homebrew" or "/usr/local") .. "/opt/open-image-denoise"
@@ -73,6 +58,37 @@ target("HoRenderer")
             add_linkdirs(libomp_prefix .. "/lib")
         end
     end
+end
+
+target("HoRenderer")
+    set_kind("binary")
+    set_symbols("debug")
+    set_strip("all") 
+    add_files("src/*.cpp",
+              "src/Core/*.cpp",
+              "src/Common/*.cpp")
+    
+    add_headerfiles("src/Core/*.hpp",
+                    "src/Common/*.hpp",
+                    "src/Common/*.h")
+
+    after_build(function (target)
+        os.cp("Shader/*.vert", target:targetdir())
+        os.cp("Shader/*.frag", target:targetdir())
+    end)
+
+    add_renderer_dependencies()
+
+-- Headless benchmark and image-regression check: xmake build HoBench && xmake run HoBench
+target("HoBench")
+    set_kind("binary")
+    set_default(false)
+    set_symbols("debug")
+    add_includedirs("src")
+    add_files("bench/Benchmark.cpp",
+              "src/Core/*.cpp",
+              "src/Common/*.cpp")
+    add_renderer_dependencies()
 
 --
 -- If you want to known more usage about xmake, please see https://xmake.io

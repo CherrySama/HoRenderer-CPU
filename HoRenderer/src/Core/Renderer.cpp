@@ -5,13 +5,10 @@
 #include "ProgressiveImage.hpp"
 
 
-Renderer::Renderer(std::unique_ptr<Camera> cam, std::unique_ptr<Integrator> it, std::unique_ptr<Sampler> sam, std::unique_ptr<Scene> sc)
+Renderer::Renderer(RenderSetup setup)
+    : camera(std::move(setup.camera)), integrator(std::move(setup.integrator)),
+      sampler(std::move(setup.sampler)), scene(std::move(setup.scene))
 {
-    camera = std::move(cam);
-    integrator = std::move(it);
-    sampler = std::move(sam);
-    scene = std::move(sc);
-
     if (!camera || !integrator || !sampler || !scene) {
         throw std::invalid_argument("Renderer dependencies must not be null");
     }

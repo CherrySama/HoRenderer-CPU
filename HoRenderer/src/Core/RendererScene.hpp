@@ -4,13 +4,13 @@
 #pragma once
 
 #include "Util.hpp"
-#include "Renderer.hpp"
+#include "RenderSetup.hpp"
 
 namespace RendererScene {
-    std::shared_ptr<Renderer> CornellBox();
+    RenderSetup CornellBox();
 
-    std::shared_ptr<Renderer> HeterogeneousBunny();
+    RenderSetup HeterogeneousBunny();
 
-    std::shared_ptr<Renderer> SpaichingenHill();
-    std::shared_ptr<Renderer> McLaren();
+    RenderSetup SpaichingenHill();
+    RenderSetup McLaren();
 }

@@ -90,6 +90,19 @@ xmake
 xmake run HoRenderer
 ```
 
+### Benchmark and regression check
+
+`HoBench` renders the built-in scenes headlessly through the production integrator, reports timing and writes the mean radiance as PFM. Sampling is deterministic, so passing `--baseline` with a previous output directory verifies that an optimization leaves images unchanged.
+
+```
+cd HoRenderer
+xmake build HoBench
+./build/macosx/arm64/release/HoBench --out build/bench/before            # all scenes
+./build/macosx/arm64/release/HoBench --out build/bench/after --baseline build/bench/before cornell
+```
+
+Options: `--spp N`, `--threads T` (default: all cores), scenes `cornell mclaren hill bunny`.
+
 
 
 ## Gallery

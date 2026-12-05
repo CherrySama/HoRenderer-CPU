@@ -5,14 +5,14 @@
 
 #include "Util.hpp"
 #include "RenderPass.hpp"
-#include "Integrator.hpp"
+#include "RenderSetup.hpp"
 #include "../Common/FileManager.hpp"
 
 GLuint CreateTextureRGB32F(int w, int h);
 
 class Renderer{
 public:
-    Renderer(std::unique_ptr<Camera> cam, std::unique_ptr<Integrator> it, std::unique_ptr<Sampler> sam, std::unique_ptr<Scene> sc);
+    explicit Renderer(RenderSetup setup);
     ~Renderer();
 
 	bool WindowInit();

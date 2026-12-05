@@ -36,7 +36,7 @@ std::shared_ptr<OpenPBR> EmissiveSurface(const Vector3f& radiance)
 
 namespace RendererScene
 {    
-    std::shared_ptr<Renderer> McLaren()
+    RenderSetup McLaren()
     {
         CameraParams camParams = { 16.0f / 9.0f,
                                    900,
@@ -133,13 +133,10 @@ namespace RendererScene
 
         scene->BuildBVH();
         scene->BuildLightTable();
-        return std::make_shared<Renderer>(std::move(camera),
-                                          std::move(integrator),
-                                          std::move(sampler),
-                                          std::move(scene));
+        return {std::move(camera), std::move(integrator), std::move(sampler), std::move(scene)};
     }
 
-    std::shared_ptr<Renderer> CornellBox()
+    RenderSetup CornellBox()
     {
         CameraParams camParams = { 1.0f,
                                    600,
@@ -238,11 +235,10 @@ namespace RendererScene
 
         scene->BuildBVH();
         scene->BuildLightTable(); 
-        auto renderer = std::make_shared<Renderer>(std::move(camera), std::move(integrator), std::move(sampler), std::move(scene));
-        return renderer;
+        return {std::move(camera), std::move(integrator), std::move(sampler), std::move(scene)};
     }
 
-    std::shared_ptr<Renderer> HeterogeneousBunny()
+    RenderSetup HeterogeneousBunny()
     {
         CameraParams camParams = { 1.0f,
                                    600,
@@ -319,13 +315,10 @@ namespace RendererScene
 
         scene->BuildBVH();
         scene->BuildLightTable();
-        return std::make_shared<Renderer>(std::move(camera),
-                                          std::move(integrator),
-                                          std::move(sampler),
-                                          std::move(scene));
+        return {std::move(camera), std::move(integrator), std::move(sampler), std::move(scene)};
     }
 
-    std::shared_ptr<Renderer> SpaichingenHill()
+    RenderSetup SpaichingenHill()
     {
         CameraParams camParams = { 16.0f / 9.0f,
                                    900,
@@ -390,7 +383,6 @@ namespace RendererScene
         scene->BuildBVH();
         scene->BuildLightTable();
 
-        auto renderer = std::make_shared<Renderer>(std::move(camera), std::move(integrator), std::move(sampler), std::move(scene));
-        return renderer;
+        return {std::move(camera), std::move(integrator), std::move(sampler), std::move(scene)};
     }
 }

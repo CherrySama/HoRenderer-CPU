@@ -30,7 +30,7 @@ public:
     Vector2f getSphereUV(const Vector3f &hit_point) const;
     Vector3f getCenter() const { return center; }
     float getRadius() const { return radius; }
-    std::shared_ptr<Material> get_mat() const {return mat;}
+    const std::shared_ptr<Material>& get_mat() const {return mat;}
 
 private:
     Vector3f center;
@@ -82,7 +82,7 @@ public:
     Vector3f get_u() const {return u;}
     Vector3f get_v() const {return v;}
     Vector3f get_Q() const {return Q;}
-    std::shared_ptr<Material> get_mat() const {return mat;}
+    const std::shared_ptr<Material>& get_mat() const {return mat;}
     
 private:
     Vector3f Q;    // The base point of the quadrilateral (a corner point)

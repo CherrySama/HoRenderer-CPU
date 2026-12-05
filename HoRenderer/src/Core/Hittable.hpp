@@ -17,7 +17,8 @@ public:
     Vector3f bitangent = Vector3f(0.0f);
     float t;
     bool front_face;
-    std::shared_ptr<Material> mat;
+    // Non-owning: shapes (or the integrator, for medium variants) keep the material alive.
+    const Material* mat = nullptr;
     Vector2f uv;
     const Hittable* hit_object = nullptr;
     int interior_medium_id = -1;  // Internal medium ID, -1 means vacuum

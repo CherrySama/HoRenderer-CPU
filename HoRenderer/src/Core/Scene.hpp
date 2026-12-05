@@ -54,9 +54,10 @@ public:
     void AddEnvLight(std::shared_ptr<InfiniteAreaLight> env_light);
     const std::vector<std::shared_ptr<Hittable>> GetObjects() const;
     const std::vector<std::shared_ptr<Light>> &GetLights() const;
-    const std::shared_ptr<Medium> GetMedium(int medium_id) const;
+    const std::shared_ptr<Medium>& GetMedium(int medium_id) const;
 
     void BuildBVH();
+    // Caches light powers and shapes for sampling; call after all lights are added.
     void BuildLightTable();
     bool isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const override;
     AABB getBoundingBox() const override;
@@ -77,4 +78,8 @@ private:
     std::vector<std::shared_ptr<Medium>> media;
     std::shared_ptr<InfiniteAreaLight> environment_light = nullptr;
     AliasTable1D lightTable;
+    // Per-light selection data cached by BuildLightTable (GetPower is expensive).
+    std::vector<float> light_power;
+    std::vector<const Hittable*> light_shapes;
+    float environment_power = 0.0f;
 };

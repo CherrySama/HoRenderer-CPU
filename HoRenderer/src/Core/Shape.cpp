@@ -81,7 +81,7 @@ bool Sphere::isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const
                                Vector3f(-outward_normal.z, 0.0f, outward_normal.x),
                                glm::cross(outward_normal,
                                           Vector3f(-outward_normal.z, 0.0f, outward_normal.x)));
-            rec.mat = mat;
+            rec.mat = mat.get();
             rec.uv = getSphereUV(rec.p);
             rec.hit_object = this;
             rec.interior_medium_id = interior_id;
@@ -99,7 +99,7 @@ bool Sphere::isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const
                                Vector3f(-outward_normal.z, 0.0f, outward_normal.x),
                                glm::cross(outward_normal,
                                           Vector3f(-outward_normal.z, 0.0f, outward_normal.x)));
-            rec.mat = mat;
+            rec.mat = mat.get();
             rec.uv = getSphereUV(rec.p);
             rec.hit_object = this;
             rec.interior_medium_id = interior_id;
@@ -159,7 +159,7 @@ bool Quad::isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const
     rec.p = hit_point;
     rec.set_face_normal(r, normal);
     SetHitTangentFrame(rec, normal, u, v);
-    rec.mat = mat;
+    rec.mat = mat.get();
     rec.uv = Vector2f(alpha, beta);
     rec.hit_object = this;
     rec.interior_medium_id = interior_id;
@@ -549,7 +549,7 @@ bool Mesh::isHit(const Ray& r, Vector2f t_interval, Hit_Payload& rec) const
         rec.uv = Vector2f(rayhit.hit.u, rayhit.hit.v);
     }
 
-    rec.mat = materials[triangle_material_slots[rayhit.hit.primID]];
+    rec.mat = materials[triangle_material_slots[rayhit.hit.primID]].get();
     rec.hit_object = this;
     rec.interior_medium_id = interior_id;
     rec.exterior_medium_id = exterior_id;
@@ -653,7 +653,7 @@ bool LiquidContainer::isHit(const Ray& r, Vector2f t_interval, Hit_Payload& rec)
                 rec.tangent = Vector3f(1.0f, 0.0f, 0.0f);
                 rec.bitangent = Vector3f(0.0f, 0.0f, 1.0f);
                 rec.uv = Vector2f(surface_point.x, surface_point.z);
-                rec.mat = liquid_surface_material;
+                rec.mat = liquid_surface_material.get();
                 rec.hit_object = this;
                 rec.interior_medium_id = liquid_medium_id;
                 rec.exterior_medium_id = surrounding_medium_id;

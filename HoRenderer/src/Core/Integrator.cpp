@@ -95,7 +95,11 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
         std::shared_ptr<Medium> exterior;
         Vector3f exterior_ior;
     };
-    std::vector<InteriorState> interiors;
+    // Reused per thread: avoids a heap allocation for every path entering glass.
+    static thread_local std::vector<InteriorState> interiors;
+    interiors.clear();
+    // Owns a medium-specific material variant while surface_hit points at it.
+    std::shared_ptr<Material> material_variant;
     auto TransmittedMedium = [&](const Hit_Payload& hit) {
         if (!hit.mat || !hit.mat->OwnsInteriorMedium())
             return world.GetMedium(world.UpdateMediumId(current_ray, hit, current_medium_id));
@@ -161,7 +165,8 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
                         if (i->owner == surface_hit.hit_object) { exterior_ior = i->exterior_ior; break; }
                 }
                 const int channel = transport_channel >= 0 ? transport_channel : 1;
-                if (auto material = surface_hit.mat->InMedium(exterior_ior[channel])) surface_hit.mat = std::move(material);
+                if ((material_variant = surface_hit.mat->InMedium(exterior_ior[channel])))
+                    surface_hit.mat = material_variant.get();
             }
         }
         float t_surface = hit_surface ? surface_hit.t : Infinity;
@@ -208,7 +213,7 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
             if (light_pdf > Epsilon) {
                 // A volume interaction has no surface normal to offset along.
                 Ray shadow_ray(scatter_pos, glm::normalize(light_direction));
-                Vector3f shadow_transmittance = CalculateShadowTransmittance(shadow_ray, world, sampler, current_medium_id, sampled_light_shape, current_medium);
+                Vector3f shadow_transmittance = CalculateShadowTransmittance(shadow_ray, world, sampler, current_medium_id, sampled_light_shape, current_medium.get());
                 
                 auto phase_func = medium->GetPhaseFunction();
                 float phase_value = phase_func->Evaluate(-current_ray.direction(), light_direction);
@@ -279,7 +284,7 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
 
                 // NEE
                 Vector3f direct_lighting = EstimateDirectLighting(current_ray, surface_hit, world, sampler, current_medium_id,
-                                                                 current_medium, TransmittedMedium(surface_hit));
+                                                                 current_medium.get(), TransmittedMedium(surface_hit).get());
                 total_radiance += path_throughput * direct_lighting;
 
                 // BSDF
@@ -406,7 +411,7 @@ Vector3f Integrator::VolumeIntegrator(const Ray &r, int max_depth, const Scene &
 }
 
 Vector3f Integrator::EstimateDirectLighting(const Ray &r_in, const Hit_Payload &rec, const Scene &world, Sampler &sampler, int current_medium_id,
-                                          std::shared_ptr<Medium> current_medium, std::shared_ptr<Medium> transmitted_medium)
+                                          const Medium* current_medium, const Medium* transmitted_medium)
 {
     Vector3f direct_lighting(0.0f); 
     Vector3f V = -glm::normalize(r_in.direction());
@@ -479,12 +484,12 @@ Vector3f Integrator::CalculateShadowTransmittance(const Ray &shadow_ray,
                                                   Sampler& sampler,
                                                   int initial_medium_id,
                                                   const Hittable* target_light_shape,
-                                                  std::shared_ptr<Medium> initial_medium)
+                                                  const Medium* initial_medium)
 {
     Vector3f transmittance(1.0f);
     Ray current_ray = shadow_ray;
     int medium_id = initial_medium_id;
-    auto medium = initial_medium ? initial_medium : world.GetMedium(medium_id);
+    const Medium* medium = initial_medium ? initial_medium : world.GetMedium(medium_id).get();
 
     for (int bounce = 0; bounce < 32; bounce++) {
         Hit_Payload hit;
@@ -509,7 +514,7 @@ Vector3f Integrator::CalculateShadowTransmittance(const Ray &shadow_ray,
         if (!hit.mat) {
             // There is no material. It might be an index-matching surface. Continue propagation.
             medium_id = world.UpdateMediumId(current_ray, hit, medium_id);
-            medium = world.GetMedium(medium_id);
+            medium = world.GetMedium(medium_id).get();
             current_ray = Ray::SpawnRay(hit.p, current_ray.direction(), hit.geometric_normal);
             continue;
         }
@@ -526,7 +531,7 @@ Vector3f Integrator::CalculateShadowTransmittance(const Ray &shadow_ray,
 
 void Integrator::SetNumThreads(int threads)
 {
-    num_threads = threads;
+    num_threads = threads > 0 ? threads : std::max(1, omp_get_num_procs());
 }
 
 int Integrator::GetNumThreads() const

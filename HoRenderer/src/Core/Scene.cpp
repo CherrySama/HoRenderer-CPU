@@ -176,12 +176,12 @@ const std::vector<std::shared_ptr<Light>> &Scene::GetLights() const
     return lights;
 }
 
-const std::shared_ptr<Medium> Scene::GetMedium(int medium_id) const
+const std::shared_ptr<Medium>& Scene::GetMedium(int medium_id) const
 {
-    if (medium_id >= 0 && medium_id < media.size()) 
+    static const std::shared_ptr<Medium> vacuum;
+    if (medium_id >= 0 && medium_id < media.size())
         return media[medium_id];
-    
-    return nullptr; // vacuum
+    return vacuum;
 }
 
 void Scene::BuildBVH()
@@ -193,14 +193,15 @@ void Scene::BuildBVH()
 void Scene::BuildLightTable()
 {
     lightTable = AliasTable1D();
-    if (lights.empty()) return;
-    
-    std::vector<float> power(lights.size());
-    for (int i = 0; i < lights.size(); i++) {
-        auto light = lights[i];
-        power[i] = light->GetPower();
+    environment_power = environment_light ? environment_light->GetPower() : 0.0f;
+    light_power.resize(lights.size());
+    light_shapes.resize(lights.size());
+    for (size_t i = 0; i < lights.size(); i++) {
+        light_power[i] = lights[i]->GetPower();
+        light_shapes[i] = lights[i]->GetShape().get();
     }
-    lightTable = AliasTable1D(power);
+    if (!lights.empty())
+        lightTable = AliasTable1D(light_power);
 }
 
 bool Scene::isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const
@@ -241,7 +242,7 @@ Vector3f Scene::SampleLights(const Ray& r_in, const Hit_Payload& rec, Vector3f& 
 {
     sampled_light_shape = nullptr;
     const bool has_finite_lights = !lights.empty() && lightTable.Sum() > 0.0f;
-    const bool has_environment_light = environment_light && environment_light->GetPower() > 0.0f;
+    const bool has_environment_light = environment_light && environment_power > 0.0f;
     const LightCategoryProbabilities category_probabilities =
         GetLightCategoryProbabilities(has_finite_lights, has_environment_light);
 
@@ -260,13 +261,13 @@ Vector3f Scene::SampleLights(const Ray& r_in, const Hit_Payload& rec, Vector3f& 
             pdf = 0.0f;
             return Vector3f(0.0f);
         }
-        auto light = lights[index];
-        sampled_light_shape = light->GetShape().get();
+        const Light& light = *lights[index];
+        sampled_light_shape = light_shapes[index];
 
         float light_pdf = 0.0f;
-        Vector3f radiance = light->Sample(r_in, rec, light_direction, light_pdf, sampler);
+        Vector3f radiance = light.Sample(r_in, rec, light_direction, light_pdf, sampler);
 
-        float light_selection_pdf = light->GetPower() / lightTable.Sum();
+        float light_selection_pdf = light_power[index] / lightTable.Sum();
         pdf = light_pdf * light_selection_pdf * category_probabilities.finite;
 
         return radiance;
@@ -279,7 +280,7 @@ Vector3f Scene::SampleLights(const Ray& r_in, const Hit_Payload& rec, Vector3f& 
 Vector3f Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &light_rec, float &pdf) const
 {
     const bool has_finite_lights = !lights.empty() && lightTable.Sum() > 0.0f;
-    const bool has_environment_light = environment_light && environment_light->GetPower() > 0.0f;
+    const bool has_environment_light = environment_light && environment_power > 0.0f;
     const LightCategoryProbabilities category_probabilities =
         GetLightCategoryProbabilities(has_finite_lights, has_environment_light);
 
@@ -292,17 +293,16 @@ Vector3f Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &light_re
     pdf = 0.0f;
 
     if (has_finite_lights) {
-        for (int i = 0; i < lights.size(); i++) {
-            auto light = lights[i];
-            if (light->GetShape().get() != light_rec.hit_object) {
+        for (size_t i = 0; i < lights.size(); i++) {
+            if (light_shapes[i] != light_rec.hit_object) {
                 continue;
             }
             float light_pdf = 0.0f;
 
-            Vector3f light_radiance = light->Evaluate(light_ray, light_rec, light_pdf);
+            Vector3f light_radiance = lights[i]->Evaluate(light_ray, light_rec, light_pdf);
 
             if (light_pdf > 0.0f) {
-                float light_prob = light->GetPower() / lightTable.Sum();
+                float light_prob = light_power[i] / lightTable.Sum();
 
                 light_pdf *= light_prob * category_probabilities.finite;
                 radiance = light_radiance;
@@ -331,7 +331,7 @@ Vector3f Scene::EvaluateEnvLight(const Ray &ray, float &pdf) const
 {
     if (environment_light) {
         const bool has_finite_lights = !lights.empty() && lightTable.Sum() > 0.0f;
-        const bool has_environment_light = environment_light->GetPower() > 0.0f;
+        const bool has_environment_light = environment_power > 0.0f;
         const LightCategoryProbabilities category_probabilities =
             GetLightCategoryProbabilities(has_finite_lights, has_environment_light);
         Hit_Payload dummy_hit;

@@ -18,8 +18,12 @@ struct PixelAov {
 
 class Integrator{
 public:
-    Integrator(int width, int height, int threads = 16, int bounce = 10) :
-        num_threads(threads), max_bounce(bounce) {
+    // Pass AllThreads to use every logical core (performance and efficiency cores).
+    static constexpr int AllThreads = 0;
+
+    Integrator(int width, int height, int threads = AllThreads, int bounce = 10) :
+        max_bounce(bounce) {
+        SetNumThreads(threads);
         Resize(width, height);
     }
     ~Integrator();
@@ -31,10 +35,10 @@ public:
     Vector3f VolumeIntegrator(const Ray &r, int max_depth, const Scene &world, Sampler &sampler, int initial_medium_id,
                               PixelAov *aov = nullptr);
     Vector3f EstimateDirectLighting(const Ray &r_in, const Hit_Payload &rec, const Scene &world, Sampler &sampler, int current_medium_id,
-                                   std::shared_ptr<Medium> current_medium = nullptr, std::shared_ptr<Medium> transmitted_medium = nullptr);
+                                   const Medium* current_medium = nullptr, const Medium* transmitted_medium = nullptr);
     float PowerHeuristic(float pdf1, float pdf2, int beta = 2);
     Vector3f CalculateShadowTransmittance(const Ray &shadow_ray, const Scene &world, Sampler& sampler, int initial_medium_id, const Hittable* target_light_shape,
-                                        std::shared_ptr<Medium> initial_medium = nullptr);
+                                        const Medium* initial_medium = nullptr);
 
     void SetNumThreads(int threads);
     int GetNumThreads() const;

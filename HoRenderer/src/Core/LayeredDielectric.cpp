@@ -6,45 +6,33 @@
 #include "Hittable.hpp"
 #include "Medium.hpp"
 #include "Sampler.hpp"
-#include "FilmFresnel.hpp"
 
 namespace {
-std::shared_ptr<const ThinFilm::Fresnel> InterfaceFilm(const OpenPBRParameters& p, float exterior, int channel,
-                                                       const Vector2f& uv = Vector2f(0), bool point = false,
-                                                       float frozen_ior = 0)
-{
-    if (p.HasVaryingBaseOptics() && !point)
-        return nullptr;
-    const float thickness = point ? std::max(0.0f, p.thin_film_thickness.Evaluate(uv)) : p.thin_film_thickness.value;
-    if (p.thin_film_weight.value == 0 || thickness == 0)
-        return nullptr;
-    if (point)
-        return ThinFilm::Fresnel::ForPoint(exterior, frozen_ior > 0 ? frozen_ior : p.InteriorIOR(uv)[channel],
-                                           std::max(1e-4f, p.thin_film_ior.Evaluate(uv)), thickness,
-                                           glm::clamp(p.base_weight.Evaluate(uv), 0.0f, 1.0f) *
-                                               glm::clamp(p.base_color.Evaluate(uv), Vector3f(0), Vector3f(1)),
-                                           glm::clamp(p.specular_color.Evaluate(uv), Vector3f(0), Vector3f(1)));
-    return std::make_shared<ThinFilm::Fresnel>(exterior, p.InteriorIOR()[channel], p.thin_film_ior.value,
-                                               p.thin_film_thickness.value, 1, p.base_color.value * p.base_weight.value,
-                                               p.specular_color.value);
-}
 
-SurfaceLobes::SheetSample SampleBoundary(const SurfaceLobes::GGXReflection& distribution, double eta, bool inside,
-                                         const Vector3f& view, Sampler& sampler, float film_weight)
+SurfaceLobes::SheetSample SampleBoundary(const SurfaceLobes::GGXReflection& distribution,
+                                         double eta,
+                                         bool inside,
+                                         const Vector3f& view,
+                                         Sampler& sampler,
+                                         float film_weight,
+                                         const SurfaceLobes::ThinFilmInterfaceParams* film,
+                                         const SampledWavelengths& lambda)
 {
     const Vector2f u = sampler.get_2d_sample();
     const float branch = sampler.random_float();
-    if (distribution.HasFilm() && (film_weight == 1 || (film_weight > 0 && sampler.random_float() < film_weight)))
-        return SurfaceLobes::SampleFilmInterface(distribution, eta, inside, view, u, branch);
+    if (film && film->thickness_um > 0.0 &&
+        (film_weight == 1.0f || (film_weight > 0.0f && sampler.random_float() < film_weight))) {
+        return SurfaceLobes::SampleFilmInterface(distribution, eta, inside, *film, lambda, view, u, branch);
+    }
     const SurfaceLobes::CompensatedDielectric boundary(distribution, eta, inside);
     const auto event = boundary.Sample(view, u, branch);
-    return {event.direction, Vector3f(event.value), event.pdf, event.delta};
+    return {event.direction, SampledSpectrum(event.value), event.pdf, event.delta};
 }
 
-bool Continue(Vector3f& weight, int bounce, Sampler& sampler)
+bool Continue(SampledSpectrum& weight, const SampledWavelengths& lambda, int bounce, Sampler& sampler)
 {
-    const float maximum = glm::compMax(weight);
-    if (!(maximum > 0.0f) || !std::isfinite(maximum))
+    const float maximum = weight.ActiveMax(lambda);
+    if (!(maximum > 0.0f) || !weight.IsFinite())
         return false;
     if (bounce < 8)
         return true;
@@ -55,13 +43,16 @@ bool Continue(Vector3f& weight, int bounce, Sampler& sampler)
     return true;
 }
 
-// Returns the outgoing direction and whether it is in the exterior (air).
-// Every interface contributes f*cos/pdf, including the radiance eta^2 factor;
-// the IOR factors telescope across the full coating/base path.
-bool Boundary(const OpenPBRParameters& p, const Material& material, const SurfaceLobes::GGXRoughnessTable& bare,
-              const SurfaceLobes::GGXRoughnessTable& covered, const SurfaceLobes::GGXRoughnessTable& coat,
-              const Hit_Payload& hit, Vector3f& direction, Vector3f& weight, bool& exterior, Sampler& sampler,
-              int channel)
+bool Boundary(const OpenPBRParameters& p,
+              const Material& material,
+              const SurfaceLobes::GGXRoughnessTable& bare,
+              const SurfaceLobes::GGXRoughnessTable& covered,
+              const SurfaceLobes::GGXRoughnessTable& coat,
+              const Hit_Payload& hit,
+              Vector3f& direction,
+              SampledSpectrum& weight,
+              bool& exterior,
+              Sampler& sampler)
 {
     Hit_Payload base_hit = hit;
     base_hit.normal = material.GetSurfaceNormal(hit);
@@ -76,27 +67,34 @@ bool Boundary(const OpenPBRParameters& p, const Material& material, const Surfac
     const bool from_air = hit.front_face;
     if ((d.z < 0.0f) != from_air)
         return false;
+
     const float r = glm::clamp(p.specular_roughness.Evaluate(hit.uv), 0.0f, 1.0f);
     const float film_weight = glm::clamp(p.thin_film_weight.Evaluate(hit.uv), 0.0f, 1.0f);
+    const float film_thickness = p.thin_film_weight.value > 0.0f ? std::max(0.0f, p.thin_film_thickness.Evaluate(hit.uv)) : 0.0f;
+    const float film_ior = film_thickness > 0.0f ? std::max(1e-4f, p.thin_film_ior.Evaluate(hit.uv)) : 1.0f;
     const float transport_ior =
-        hit.interior_ior[channel] > 0 ? hit.interior_ior[channel] : p.InteriorIOR(hit.uv)[channel];
+        hit.interior_ior > 0.0f ? hit.interior_ior : p.InteriorIOR(hit.uv, hit.lambda.Hero());
     const float coat_ior = p.CoatIOR(hit.uv);
+
     auto resolve_base = [&](const SurfaceLobes::GGXRoughnessTable& table, float outside) {
         if (!p.HasVaryingBaseOptics())
             return table.At(r);
+        const float d_line_ior = p.InteriorIOR(hit.uv);
         return SurfaceLobes::GGXReflection(r, glm::clamp(p.specular_roughness_anisotropy.Evaluate(hit.uv), 0.0f, 1.0f),
-                                           transport_ior / outside,
-                                           InterfaceFilm(p, outside, channel, hit.uv, true, transport_ior), false);
+                                           d_line_ior / outside, false);
     };
+
     if (sampler.random_float() >= p.coat_weight.value) {
         const auto distribution = resolve_base(bare, p.exterior_ior);
-        const double eta = from_air ? transport_ior / p.exterior_ior : double(p.exterior_ior) / transport_ior;
-        const auto event = SampleBoundary(distribution, eta, !from_air, from_air ? -d : d, sampler, film_weight);
+        const double eta = from_air ? double(transport_ior) / p.exterior_ior : double(p.exterior_ior) / transport_ior;
+        const SurfaceLobes::ThinFilmInterfaceParams film_params{p.exterior_ior, film_ior, transport_ior, film_thickness};
+        const auto event = SampleBoundary(distribution, eta, !from_air, from_air ? -d : d, sampler,
+                                          film_weight, film_thickness > 0.0f ? &film_params : nullptr, hit.lambda);
         if (!(event.pdf > 0.0f))
             return false;
-        weight *= event.value * std::abs(event.direction.z) / event.pdf;
+        weight *= event.value * (std::abs(event.direction.z) / event.pdf);
         if (from_air && event.direction.z > 0.0f)
-            weight *= glm::clamp(p.specular_color.Evaluate(hit.uv), Vector3f(0), Vector3f(1));
+            weight *= p.specular_color.EvaluateAlbedo(hit.uv, hit.lambda);
         d = from_air ? event.direction : -event.direction;
         exterior = d.z > 0.0f;
         direction = glm::normalize(frame.World(d));
@@ -107,26 +105,33 @@ bool Boundary(const OpenPBRParameters& p, const Material& material, const Surfac
             p.HasVaryingCoatOptics()
                 ? SurfaceLobes::GGXReflection(coat_r,
                                               glm::clamp(p.coat_roughness_anisotropy.Evaluate(hit.uv), 0.0f, 1.0f),
-                                              coat_ior / p.exterior_ior, nullptr, false)
+                                              coat_ior / p.exterior_ior, false)
                 : coat.At(coat_r);
-        const Vector3f tint = glm::clamp(p.coat_color.Evaluate(hit.uv), Vector3f(0), Vector3f(1));
+        const SampledSpectrum tint = p.coat_color.EvaluateAlbedo(hit.uv, hit.lambda);
+        const SurfaceLobes::ThinFilmInterfaceParams film_params{coat_ior, film_ior, transport_ior, film_thickness};
         int region = from_air ? 0 : 2;
         int interface = from_air ? 0 : 1;
         for (int bounce = 0;; ++bounce) {
             const bool above = region == interface;
             const ShadingFrame& local_frame = interface == 0 ? coat_frame : frame;
             d = local_frame.Local(direction);
-            if ((d.z < 0) != above)
+            if ((d.z < 0.0f) != above)
                 return false;
-            const double ratio = interface == 0 ? coat_ior / p.exterior_ior : double(transport_ior) / coat_ior;
-            const auto event =
-                SampleBoundary(interface == 0 ? coat_distribution : base_distribution, above ? ratio : 1.0 / ratio,
-                               !above, above ? -d : d, sampler, film_weight);
+            const double ratio = interface == 0 ? double(coat_ior) / p.exterior_ior : double(transport_ior) / coat_ior;
+            const auto event = SampleBoundary(
+                interface == 0 ? coat_distribution : base_distribution,
+                above ? ratio : 1.0 / ratio,
+                !above,
+                above ? -d : d,
+                sampler,
+                film_weight,
+                (interface == 1 && film_thickness > 0.0f) ? &film_params : nullptr,
+                hit.lambda);
             if (!(event.pdf > 0.0f))
                 return false;
-            weight *= event.value * std::abs(event.direction.z) / event.pdf;
+            weight *= event.value * (std::abs(event.direction.z) / event.pdf);
             if (interface == 1 && above && event.direction.z > 0.0f)
-                weight *= glm::clamp(p.specular_color.Evaluate(hit.uv), Vector3f(0), Vector3f(1));
+                weight *= p.specular_color.EvaluateAlbedo(hit.uv, hit.lambda);
             d = above ? event.direction : -event.direction;
             direction = glm::normalize(local_frame.World(d));
             if (event.direction.z < 0.0f)
@@ -135,10 +140,9 @@ bool Boundary(const OpenPBRParameters& p, const Material& material, const Surfac
                 exterior = region == 0;
                 break;
             }
-            // coat_color is two passes at normal incidence, hence one half here.
             const float coat_cosine = coat_frame.Local(direction).z;
-            weight *= glm::pow(tint, Vector3f(0.5f / std::max(std::abs(coat_cosine), 1e-7f)));
-            if (!Continue(weight, bounce, sampler))
+            weight *= Pow(tint, 0.5f / std::max(std::abs(coat_cosine), 1e-7f));
+            if (!Continue(weight, hit.lambda, bounce, sampler))
                 return false;
             interface = coat_cosine < 0.0f ? 1 : 0;
         }
@@ -146,61 +150,55 @@ bool Boundary(const OpenPBRParameters& p, const Material& material, const Surfac
     const Vector3f outward = hit.front_face ? hit.geometric_normal : -hit.geometric_normal;
     return (glm::dot(direction, outward) > 0.0f) == exterior;
 }
-}
+} // namespace
 
 LayeredDielectric::LayeredDielectric(const OpenPBRParameters& p, std::shared_ptr<Medium> medium)
-    : medium(std::move(medium))
+    : bare(p.HasVaryingBaseOptics() ? 0.0f : p.specular_roughness.value,
+           p.specular_roughness_anisotropy.value,
+           p.InteriorIOR() / p.exterior_ior,
+           !p.HasVaryingBaseOptics() && bool(p.specular_roughness.texture)),
+      covered(p.HasVaryingBaseOptics() ? 0.0f : p.specular_roughness.value,
+              p.specular_roughness_anisotropy.value,
+              p.InteriorIOR() / p.coat_ior.value,
+              !p.HasVaryingBaseOptics() && bool(p.specular_roughness.texture)),
+      medium(std::move(medium))
 {
-    const int count = p.transmission_dispersion_scale.value > 0 ? 3 : 1;
-    bare.reserve(count);
-    covered.reserve(count);
-    for (int i = 0; i < count; ++i) {
-        const float eta = p.InteriorIOR()[i];
-        if (!std::isfinite(eta) || eta <= 0)
+    for (float wl : {LambdaMin, 587.6f, LambdaMax}) {
+        const float eta = p.InteriorIOR(Vector2f(0.0f), wl);
+        if (!std::isfinite(eta) || eta <= 0.0f)
             throw std::invalid_argument("OpenPBR: dispersion yields a nonpositive or nonfinite refractive index");
-        const bool varying = p.HasVaryingBaseOptics();
-        bare.emplace_back(varying ? 0 : p.specular_roughness.value, p.specular_roughness_anisotropy.value,
-                          eta / p.exterior_ior, !varying && bool(p.specular_roughness.texture),
-                          InterfaceFilm(p, p.exterior_ior, i));
-        covered.emplace_back(varying ? 0 : p.specular_roughness.value, p.specular_roughness_anisotropy.value,
-                             eta / p.coat_ior.value, !varying && bool(p.specular_roughness.texture),
-                             InterfaceFilm(p, p.coat_ior.value, i));
     }
 }
 
-BSDFSample LayeredDielectric::Sample(const OpenPBRParameters& p, const Material& material,
-                                     const SurfaceLobes::GGXRoughnessTable& coat, const Ray& incident,
-                                     const Hit_Payload& entry, Sampler& sampler) const
+BSDFSample LayeredDielectric::Sample(const OpenPBRParameters& p,
+                                     const Material& material,
+                                     const SurfaceLobes::GGXRoughnessTable& coat,
+                                     const Ray& incident,
+                                     const Hit_Payload& entry,
+                                     Sampler& sampler) const
 {
     if (!p.geometry_thin_walled && !entry.scene_transport && !entry.hit_object)
         return {};
-    Vector3f weight(1.0f), direction = glm::normalize(incident.direction());
-    const int channel =
-        bare.size() == 1
-            ? 0
-            : (entry.transport_channel >= 0 ? entry.transport_channel : std::min(int(sampler.random_float() * 3), 2));
-    if (bare.size() > 1 && entry.transport_channel < 0) {
-        weight = Vector3f(0);
-        weight[channel] = 3;
-    }
+
     Hit_Payload hit = entry;
-    if (glm::compMax(entry.interior_ior) <= 0)
-        hit.interior_ior = p.InteriorIOR(entry.uv);
-    // A thin sheet is entered from its exterior on either side. The payload's
-    // face-forward normal already points towards the incident ray.
+    const bool dispersive = p.transmission_dispersion_scale.Evaluate(entry.uv) > 0.0f;
+    if (dispersive)
+        hit.lambda.TerminateSecondary();
+    if (hit.interior_ior <= 0.0f)
+        hit.interior_ior = p.InteriorIOR(entry.uv, hit.lambda.Hero());
     if (p.geometry_thin_walled)
         hit.front_face = true;
-    const Vector3f surface_tint = glm::clamp(p.transmission_color.Evaluate(entry.uv), Vector3f(0), Vector3f(1));
+
+    SampledSpectrum weight(1.0f);
+    Vector3f direction = glm::normalize(incident.direction());
+    const SampledSpectrum surface_tint = p.transmission_color.EvaluateAlbedo(entry.uv, hit.lambda);
+
     for (int bounce = 0;; ++bounce) {
         bool exterior = false;
         const bool from_air = hit.front_face;
-        if (!Boundary(p, material, bare[channel], covered[channel], coat, hit, direction, weight, exterior, sampler,
-                      channel))
+        if (!Boundary(p, material, bare, covered, coat, hit, direction, weight, exterior, sampler))
             return {};
         if (entry.scene_transport && !p.geometry_thin_walled) {
-            // Only the zero-thickness coating is integrated here. Return the
-            // real base/exterior segment to the scene, including internal lights
-            // and objects; the integrator manages its medium and nesting stack.
             BSDFSample result;
             result.event = BSDFEvent::Nonlocal;
             result.position = entry.p;
@@ -211,7 +209,7 @@ BSDFSample LayeredDielectric::Sample(const OpenPBRParameters& p, const Material&
                 result.value *= surface_tint;
             result.pdf = 1.0f;
             result.medium_transition = from_air != exterior;
-            result.transport_channel = bare.size() > 1 ? channel : entry.transport_channel;
+            result.wavelength_dependent = dispersive;
             return result;
         }
         if (p.geometry_thin_walled) {
@@ -223,13 +221,11 @@ BSDFSample LayeredDielectric::Sample(const OpenPBRParameters& p, const Material&
                 result.direction = direction;
                 result.value = weight;
                 result.pdf = 1.0f;
-                result.transport_channel = bare.size() > 1 ? channel : entry.transport_channel;
+                result.wavelength_dependent = dispersive;
                 return result;
             }
-            // Traverse the zero-thickness base to its opposite face, including
-            // its one-pass absorption. Reverse the outward normal at that face.
             const Vector3f outward = hit.front_face ? hit.geometric_normal : -hit.geometric_normal;
-            weight *= glm::pow(surface_tint, Vector3f(1.0f / std::max(std::abs(glm::dot(direction, outward)), 1e-7f)));
+            weight *= Pow(surface_tint, 1.0f / std::max(std::abs(glm::dot(direction, outward)), 1e-7f));
             hit.front_face = false;
             hit.geometric_normal = outward;
             hit.normal = outward;
@@ -245,15 +241,19 @@ BSDFSample LayeredDielectric::Sample(const OpenPBRParameters& p, const Material&
                 result.value = weight;
                 result.pdf = 1.0f;
                 result.medium_transition = !entry.front_face;
+                result.wavelength_dependent = dispersive;
                 return result;
             }
             Ray ray = Ray::SpawnRay(hit.p, direction, hit.geometric_normal);
             for (int scatter = 0;; ++scatter) {
-                if (!entry.hit_object->isHit(ray, Vector2f(0, Infinity), hit) || hit.front_face)
+                if (!entry.hit_object->isHit(ray, Vector2f(0.0f, Infinity), hit) || hit.front_face)
                     return {};
+                hit.lambda = entry.lambda;
+                if (dispersive)
+                    hit.lambda.TerminateSecondary();
                 MediumSample event;
                 if (medium)
-                    event = medium->Sample(ray, hit.t, sampler);
+                    event = medium->Sample(ray, hit.t, hit.lambda, sampler);
                 weight *= event.weight;
                 if (!event.scattered) {
                     direction = ray.direction();
@@ -262,15 +262,15 @@ BSDFSample LayeredDielectric::Sample(const OpenPBRParameters& p, const Material&
                 const auto phase = medium->GetPhaseFunction();
                 float pdf;
                 phase->Sample(-ray.direction(), sampler.get_2d_sample(), direction, pdf);
-                if (!(pdf > 0))
+                if (!(pdf > 0.0f))
                     return {};
                 weight *= phase->Evaluate(-ray.direction(), direction) / pdf;
-                if (!Continue(weight, scatter, sampler))
+                if (!Continue(weight, hit.lambda, scatter, sampler))
                     return {};
                 ray = Ray(event.position, glm::normalize(direction));
             }
         }
-        if (!Continue(weight, bounce, sampler))
+        if (!Continue(weight, hit.lambda, bounce, sampler))
             return {};
     }
 }

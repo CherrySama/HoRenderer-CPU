@@ -143,3 +143,51 @@ OpenPBRParameters MetalOptics::ToOpenPBR(SurfaceScalar u, SurfaceScalar v, Surfa
     SetAnisotropicRoughness(p, u, v);
     return p;
 }
+
+OpenPBRParameters MetalOptics::FromSpectra(const PiecewiseLinearSpectrum& eta_spec,
+                                           const PiecewiseLinearSpectrum& k_spec,
+                                           SurfaceScalar u,
+                                           SurfaceScalar v,
+                                           SurfaceColor tint)
+{
+    for (int c = 0; c < 3; ++c) CheckUnit(tint.value[c], "tint");
+    Spectra::Init();
+    auto eval_spectral_fresnel_rgb = [&](double cosine) -> Vector3f {
+        const double c = std::clamp(cosine, 0.0, 1.0);
+        const double c2 = c * c, s2 = 1.0 - c2;
+        Vector3d xyz(0.0);
+        for (int i = 0; i < 471; ++i) {
+            const float wl = LambdaMin + float(i);
+            const double w = (i == 0 || i == 470) ? 0.5 : 1.0;
+            const double n = std::max(1e-6, double(eta_spec(wl)));
+            const double ext = std::max(0.0, double(k_spec(wl)));
+            double refl = 0.0;
+            if (!(n == 1.0 && ext == 0.0)) {
+                const double t = n * n - ext * ext - s2;
+                const double a2b2 = std::hypot(t, 2.0 * n * ext);
+                const double a = std::sqrt(std::max(0.0, (a2b2 + t) * 0.5));
+                const double t1 = a2b2 + c2, t2 = 2.0 * c * a;
+                const double t3 = a2b2 * c2 + s2 * s2, t4 = t2 * s2;
+                const double rs = (t1 - t2) / (t1 + t2);
+                refl = std::clamp(0.5 * rs * (1.0 + (t3 - t4) / (t3 + t4)), 0.0, 1.0);
+            }
+            const double illum = refl * double(Spectra::EvalD65(wl)) * w;
+            xyz.x += illum * double(Spectra::EvalCIEX(wl));
+            xyz.y += illum * double(Spectra::EvalCIEY(wl));
+            xyz.z += illum * double(Spectra::EvalCIEZ(wl));
+        }
+        xyz /= double(CIE_Y_integral);
+        return glm::clamp(Spectra::XYZToLinearSRGB(Vector3f(xyz)), Vector3f(0.0f), Vector3f(1.0f));
+    };
+
+    const Vector3f f0 = eval_spectral_fresnel_rgb(1.0);
+    const Vector3f f82 = eval_spectral_fresnel_rgb(1.0 / 7.0);
+    OpenPBRParameters p;
+    p.base_metalness = 1.0f;
+    p.base_color = {tint.value * f0, tint.texture};
+    p.specular_color = tint.texture
+        ? SurfaceColor{Vector3f(1.0f), std::make_shared<EdgeTintTexture>(tint, f0, f82)}
+        : SurfaceColor{EdgeTint(tint.value * f0, tint.value * f82)};
+    SetAnisotropicRoughness(p, u, v);
+    return p;
+}

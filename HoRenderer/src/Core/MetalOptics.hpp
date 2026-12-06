@@ -13,12 +13,15 @@ struct MetalOptics {
     Vector3f k;
 
     Vector3f Fresnel(float cosine) const;
-    // Neutral tint describes the bare metal. A nonwhite tint imports legacy
-    // albedo at F0 and (where representable) F82; the F82 tint is clamped
-    // to OpenPBR's [0,1] range. Its tinted grazing endpoint cannot be preserved
-    // by OpenPBR, whose metal Fresnel tends to white at grazing incidence.
     OpenPBRParameters ToOpenPBR(SurfaceScalar roughness_u, SurfaceScalar roughness_v,
                                SurfaceColor tint = {}) const;
+
+    // Import measured spectral complex IOR (eta(lambda), k(lambda) in nm) into OpenPBR F82-tint parameters.
+    static OpenPBRParameters FromSpectra(const PiecewiseLinearSpectrum& eta_spec,
+                                         const PiecewiseLinearSpectrum& k_spec,
+                                         SurfaceScalar roughness_u,
+                                         SurfaceScalar roughness_v,
+                                         SurfaceColor tint = {});
 };
 
 // Convert squared U/V GGX widths into OpenPBR's RMS width and aspect ratio.

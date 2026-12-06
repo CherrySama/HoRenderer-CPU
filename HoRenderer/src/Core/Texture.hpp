@@ -18,6 +18,7 @@ public:
     Texture(TextureType type) : tex_type(type) {}
     virtual ~Texture() = default;
     virtual Vector3f GetColor(float u, float v) const = 0;
+    TextureType GetType() const { return tex_type; }
 
 private:
     TextureType tex_type;

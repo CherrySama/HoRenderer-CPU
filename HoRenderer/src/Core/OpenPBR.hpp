@@ -9,25 +9,60 @@
 
 class LayeredDielectric;
 
-// RGB working space: linear sRGB, as in the rest of this renderer.
+// Authoring space: linear sRGB, uplifted to smooth spectra during evaluation.
 // ImageTexture defaults to sRGB decoding; data maps must explicitly use Linear.
 struct SurfaceColor {
     Vector3f value = Vector3f(1.0f);
     std::shared_ptr<Texture> texture;
+    RGBAlbedoSpectrum cached_albedo{};
+    RGBIlluminantSpectrum cached_illuminant{};
+    bool precomputed = false;
+
+    SurfaceColor() = default;
+    SurfaceColor(const Vector3f& v, std::shared_ptr<Texture> tex = nullptr)
+        : value(v), texture(std::move(tex)) {}
+
     SurfaceColor& operator=(const Vector3f& color)
     {
         value = color;
+        precomputed = false;
         return *this;
     }
+
+    void Precompute(bool as_illuminant = false)
+    {
+        if (!texture) {
+            if (as_illuminant)
+                cached_illuminant = RGBIlluminantSpectrum(glm::max(value, Vector3f(0.0f)));
+            else
+                cached_albedo = RGBAlbedoSpectrum(glm::clamp(value, Vector3f(0.0f), Vector3f(1.0f)));
+            precomputed = true;
+        } else {
+            precomputed = false;
+        }
+    }
+
     Vector3f Evaluate(const Vector2f& uv) const
     {
         return value * (texture ? texture->GetColor(uv.x, uv.y) : Vector3f(1.0f));
     }
+
+    SampledSpectrum EvaluateAlbedo(const Vector2f& uv, const SampledWavelengths& lambda) const
+    {
+        if (!texture && precomputed)
+            return Clamp(cached_albedo.Sample(lambda), 0.0f, 1.0f);
+        return Clamp(RGBAlbedoSpectrum(glm::clamp(Evaluate(uv), Vector3f(0.0f), Vector3f(1.0f))).Sample(lambda), 0.0f, 1.0f);
+    }
+
+    SampledSpectrum EvaluateIlluminant(const Vector2f& uv, const SampledWavelengths& lambda) const
+    {
+        if (!texture && precomputed)
+            return ClampZero(cached_illuminant.Sample(lambda));
+        return ClampZero(RGBIlluminantSpectrum(glm::max(Evaluate(uv), Vector3f(0.0f))).Sample(lambda));
+    }
 };
 
 struct SurfaceScalar {
-    // Multiplier * selected texture channel; a zero multiplier disables the map.
-    // Unit controls clamp the evaluated result to [0,1]. Emission is unbounded.
     float value = 1.0f;
     std::shared_ptr<Texture> texture;
     int channel = 0; // Packed data maps can select R, G or B.
@@ -41,26 +76,7 @@ struct SurfaceScalar {
     }
 };
 
-// OpenPBR 1.1.1 RGB implementation with the limitations below.
-// SurfaceScalar controls support linear RGB data maps;
-// GGX roughness maps interpolate preintegrated albedos across roughness slices;
-// optical scalar controls can use linear data maps. Coat coverage mixes two
-// complete closures, including their continuous and discrete proposal measures.
-// IOR is absolute and positive; exterior_ior supplies standalone/initial context.
-// The scene integrator resolves the surrounding IOR on nested closed boundaries.
-// Ordinary uncoated transmission has a local BSDF. Coat, thin film or dispersion
-// selects sampling through the virtual coating (or mirrored thin sheet), without
-// local interface NEE. Real interior segments are traced by the scene integrator,
-// including objects/lights and volume NEE. Standalone BSDF calls retain the
-// object-local path. Dispersion uses a retained three-line RGB channel.
-// Thick boundaries require closed, consistently wound, properly nested geometry.
-// SSS uses an object-local random walk with diffuse boundaries (see Subsurface.hpp)
-// or the thin-sheet diffuse reflection/transmission model. Thin film uses CIE/D65
-// RGB integration and Fresnel-dependent GGX energy tables. Textured optical
-// controls use bounded per-point profile caches. Thick rough
-// transmission uses a reciprocal separable multiple-scattering approximation.
-// Turquin GGX compensation and directional-albedo layering are non-reciprocal
-// approximations, not a full random walk through the physical layer stack.
+// OpenPBR 1.1.1 spectral implementation (pbrt-v4 Hero Wavelength transport).
 struct OpenPBRParameters {
     SurfaceScalar base_weight{1.0f};
     SurfaceColor base_color{Vector3f(0.8f)};
@@ -72,16 +88,11 @@ struct OpenPBRParameters {
     SurfaceScalar specular_roughness_anisotropy{0.0f};
     SurfaceScalar specular_ior{1.5f};
     // Initial embedding-medium context, not an OpenPBR artist control.
-    // The integrator replaces it with the actual surrounding medium when known.
     float exterior_ior = 1.0f;
     SurfaceScalar subsurface_weight{0.0f};
     SurfaceColor subsurface_color{Vector3f(0.8f)};
-    // Scene-unit MFP; zero is the local diffuse limit. Positive radii require
-    // a closed owning shape. Coefficients are sampled at the entry UV and held
-    // constant during the internal walk; no explicit scene medium is required.
     SurfaceScalar subsurface_radius{1.0f};
     SurfaceColor subsurface_radius_scale{Vector3f(1.0f, 0.5f, 0.25f)};
-    // Signed data map, multiplied by value, then clamped to [-1,1].
     SurfaceScalar subsurface_scatter_anisotropy{0.0f};
     SurfaceScalar transmission_weight{0.0f};
     SurfaceColor transmission_color;
@@ -101,31 +112,23 @@ struct OpenPBRParameters {
     SurfaceScalar coat_darkening{1.0f};
     SurfaceScalar fuzz_weight{0.0f};
     SurfaceColor fuzz_color;
-    SurfaceScalar fuzz_roughness{0.5f}; // LTC fit is evaluated in [0.01,1].
+    SurfaceScalar fuzz_roughness{0.5f};
     SurfaceScalar emission_luminance{0.0f};
     SurfaceColor emission_color;
-    // Linear tangent-space RGB normals, and RG tangent directions in [0,1].
-    // Without a separate coat normal/tangent, the base frame is inherited.
     std::shared_ptr<Texture> geometry_normal, geometry_coat_normal;
     std::shared_ptr<Texture> geometry_tangent, geometry_coat_tangent;
     SurfaceScalar geometry_opacity{1.0f};
-    // Symmetric sheet: no medium transition, depth/scatter are ignored, and
-    // transmission_color is one-pass normal-incidence absorption on either side.
     bool geometry_thin_walled = false;
+
     float SpecularWeight(const Vector2f& uv) const;
     float SpecularIOR(const Vector2f& uv) const;
     float CoatIOR(const Vector2f& uv) const;
-    Vector3f InteriorIOR(const Vector2f& uv = Vector2f(0)) const;
-    bool HasVaryingFilm() const
-    {
-        return thin_film_weight.value > 0 && thin_film_thickness.value > 0 &&
-               (thin_film_thickness.texture || thin_film_ior.texture ||
-                (base_metalness.value > 0 && (base_color.texture || base_weight.texture || specular_color.texture)));
-    }
+    float InteriorIOR(const Vector2f& uv = Vector2f(0), float wavelength_nm = 587.6f) const;
+
     bool HasVaryingBaseOptics() const
     {
         return specular_weight.texture || specular_ior.texture || (coat_weight.value > 0 && coat_ior.texture) ||
-               (specular_roughness_anisotropy.value > 0 && specular_roughness_anisotropy.texture) || HasVaryingFilm();
+               (specular_roughness_anisotropy.value > 0 && specular_roughness_anisotropy.texture);
     }
     bool HasVaryingCoatOptics() const
     {
@@ -144,11 +147,13 @@ class OpenPBR : public Material {
 public:
     explicit OpenPBR(const OpenPBRParameters& parameters);
     BSDFSample Sample(const Ray&, const Hit_Payload&, Sampler&) const override;
-    Vector3f Evaluate(const Ray&, const Hit_Payload&, const Vector3f&, float&) const override;
+    SampledSpectrum Evaluate(const Ray&, const Hit_Payload&, const Vector3f&, float&) const override;
     bool SupportsTransmission() const override;
+    bool IsDispersive(const Vector2f& uv = Vector2f(0)) const override;
+    bool IsPureSpecular(const Vector2f& uv = Vector2f(0)) const override;
     bool OwnsInteriorMedium() const override;
     std::shared_ptr<Medium> InteriorMedium(const Vector2f& uv = Vector2f(0)) const override;
-    Vector3f InteriorIOR(const Vector2f& uv = Vector2f(0)) const override;
+    float InteriorIOR(const Vector2f& uv = Vector2f(0), float wavelength_nm = 587.6f) const override;
     float ExteriorIOR() const override { return parameters.exterior_ior; }
     std::shared_ptr<Material> InMedium(float exterior_ior) const override;
     bool IsThinWalled() const override { return parameters.geometry_thin_walled; }
@@ -159,20 +164,13 @@ public:
     }
     MaterialAov Aov(const Hit_Payload& hit) const override;
     bool IsEmit() const override { return parameters.emission_luminance.value > 0.0f; }
-    Vector3f Emit(const Ray&, const Hit_Payload&, float u, float v) const override;
-    Vector3f Emit(const Vector2f& uv) const override;
-    // Closed transmission supplies its interior to the integrator automatically.
-    // Explicit shape medium bindings override this default. Register the returned
-    // medium and use its ID on a camera starting inside; zero depth returns a
-    // nonabsorbing medium carrying the optical IOR. SSS remains object-local.
-    // Volume color, scatter, anisotropy and dispersion maps are sampled at the
-    // entry UV and frozen into the homogeneous interior for that segment.
-    // HG anisotropy endpoints are regularized to +/-0.999. Thin sheets return null.
+    SampledSpectrum Emit(const Ray&, const Hit_Payload&, float u, float v) const override;
+    SampledSpectrum Emit(const Vector2f& uv, const SampledWavelengths& lambda) const override;
+    Vector3f EmitRGB(const Vector2f& uv) const override;
     std::shared_ptr<Medium> CreateInteriorMedium(const Vector2f& uv = Vector2f(0)) const;
 
 private:
-    Vector3f EvaluateDelta(const Ray&, const Hit_Payload&, const Vector3f&, float&) const;
-    // Unique per instance (never reused), keys the per-thread variant cache.
+    SampledSpectrum EvaluateDelta(const Ray&, const Hit_Payload&, const Vector3f&, float&) const;
     const uint64_t variant_cache_id;
     std::array<std::shared_ptr<OpenPBR>, 2> coat_components;
     OpenPBRParameters parameters;

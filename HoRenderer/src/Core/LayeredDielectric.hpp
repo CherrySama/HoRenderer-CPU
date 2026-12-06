@@ -9,24 +9,20 @@
 struct OpenPBRParameters;
 class Medium;
 
-// Sampling-only transport through exterior/coat/base boundaries. A virtual coating
-// preserves its refractive interfaces and optical depth, but neglects its lateral
-// displacement. Rough interfaces use the compensated GGX approximation.
-// Standalone thick transport is bounded by one owning shape; the scene integrator
-// instead receives a boundary continuation and traces the real interior itself.
-// Thin mode mirrors the
-// coating on the back of the sheet. There is no local directional PDF for the
-// integrated internal paths, so the caller must not apply competing local NEE.
-// Dispersive paths select one RGB channel for the entire internal walk, retaining
-// its Cauchy IOR at each boundary. Exterior IOR is supplied explicitly by the scene.
+// Sampling-only transport through exterior/coat/base boundaries (including thin-film
+// interference and continuous hero-wavelength dispersion).
 class LayeredDielectric {
 public:
     LayeredDielectric(const OpenPBRParameters&, std::shared_ptr<Medium>);
-    BSDFSample Sample(const OpenPBRParameters&, const Material&, const SurfaceLobes::GGXRoughnessTable& coat,
-                      const Ray&, const Hit_Payload&, Sampler&) const;
+    BSDFSample Sample(const OpenPBRParameters&,
+                      const Material&,
+                      const SurfaceLobes::GGXRoughnessTable& coat,
+                      const Ray&,
+                      const Hit_Payload&,
+                      Sampler&) const;
 
 private:
-    std::vector<SurfaceLobes::GGXRoughnessTable> bare;
-    std::vector<SurfaceLobes::GGXRoughnessTable> covered;
+    SurfaceLobes::GGXRoughnessTable bare;
+    SurfaceLobes::GGXRoughnessTable covered;
     std::shared_ptr<Medium> medium;
 };

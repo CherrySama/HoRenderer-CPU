@@ -5,6 +5,7 @@
 
 #include "Ray.hpp"
 #include "AABB.hpp"
+#include "Spectrum.hpp"
 
 class Hittable;
 
@@ -25,10 +26,10 @@ public:
     int exterior_medium_id = -1;  // External medium ID, -1 means vacuum
     // Integrator context. Standalone BSDF callers retain object-local transport.
     bool scene_transport = false;
-    int transport_channel = -1; // -1: RGB; otherwise one retained dispersive channel.
-    // Absolute d-line IOR of the owning interior. The integrator supplies this
-    // on exits so a UV-varying entry IOR remains frozen for the whole segment.
-    Vector3f interior_ior = Vector3f(0.0f);
+    SampledWavelengths lambda;
+    // Active absolute IOR of the owning interior at lambda.Hero(). The integrator
+    // supplies this on exits so a UV-varying entry IOR remains frozen for the segment.
+    float interior_ior = 0.0f;
 
 public:
     void set_face_normal(const Ray &r, const Vector3f &outward_normal);

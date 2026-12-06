@@ -57,6 +57,7 @@ public:
     void AddLights(std::shared_ptr<Light> light);
     void AddMedium(std::shared_ptr<Medium> medium);
     void AddEnvLight(std::shared_ptr<InfiniteAreaLight> env_light);
+    void SetBackgroundColor(const Vector3f& rgb) { background_color = glm::max(rgb, Vector3f(0.0f)); }
     const std::vector<std::shared_ptr<Hittable>> GetObjects() const;
     const std::vector<std::shared_ptr<Light>> &GetLights() const;
     const std::shared_ptr<Medium>& GetMedium(int medium_id) const;
@@ -74,10 +75,14 @@ public:
     bool HasOnlyOpaqueSurfaces() const { return embree_scene && only_opaque_surfaces; }
     AABB getBoundingBox() const override;
 
-    Vector3f SampleLights(const Ray &r_in, const Hit_Payload &rec, Vector3f &light_direction, float &pdf, Sampler &sampler, const Hittable*& sampled_light_shape) const;
-    Vector3f EvaluateLights(const Ray &light_ray, const Hit_Payload &light_rec, float &pdf) const;
-    Vector3f SampleEnvLight(const Ray &ray) const;
-    Vector3f EvaluateEnvLight(const Ray &ray, float &pdf) const;
+    SampledSpectrum SampleLights(const Ray &r_in, const Hit_Payload &rec, const SampledWavelengths &lambda,
+                                 Vector3f &light_direction, float &light_distance, float &pdf, bool &is_delta_light,
+                                 Sampler &sampler, const Hittable*& sampled_light_shape) const;
+    const Light* SampleCausticLight(Sampler &sampler, float &selection_pdf) const;
+    SampledSpectrum EvaluateLights(const Ray &light_ray, const Hit_Payload &light_rec, const SampledWavelengths &lambda, float &pdf) const;
+    SampledSpectrum SampleEnvLight(const Ray &ray, const SampledWavelengths &lambda) const;
+    SampledSpectrum EvaluateEnvLight(const Ray &ray, const SampledWavelengths &lambda, float &pdf) const;
+    Vector3f SampleEnvLightRGB(const Ray &ray) const;
 
     // Media Management
     int UpdateMediumId(const Ray &ray, const Hit_Payload &hit, int current_medium_id) const;
@@ -96,8 +101,11 @@ private:
     std::vector<std::shared_ptr<Medium>> media;
     std::shared_ptr<InfiniteAreaLight> environment_light = nullptr;
     AliasTable1D lightTable;
+    AliasTable1D causticLightTable;
     // Per-light selection data cached by BuildLightTable (GetPower is expensive).
     std::vector<float> light_power;
+    std::vector<float> caustic_light_power;
     std::vector<const Hittable*> light_shapes;
     float environment_power = 0.0f;
+    Vector3f background_color{0.05f};
 };

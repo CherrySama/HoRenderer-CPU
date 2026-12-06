@@ -34,9 +34,9 @@ ShadingFrame::ShadingFrame(const Hit_Payload& hit, const Vector3f& normal, const
     }
 }
 
-Vector3f Material::Emit(const Ray& r_in, const Hit_Payload& rec, float u, float v) const
+SampledSpectrum Material::Emit(const Ray& r_in, const Hit_Payload& rec, float u, float v) const
 {
-	return Vector3f(0);
+	return SampledSpectrum(0.0f);
 }
 
 bool Material::IsScatteringDirectionValid(const Hit_Payload& rec,

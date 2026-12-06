@@ -4,10 +4,9 @@
 #pragma once
 
 #include "Util.hpp"
+#include "Spectrum.hpp"
 #include <array>
-namespace ThinFilm {
-class Fresnel;
-}
+#include <complex>
 
 // Local coordinates: z is the surface normal, x is the surface tangent.
 // All continuous densities are with respect to solid angle.
@@ -18,7 +17,24 @@ float DielectricFresnel(double cosine, double relative_ior);
 // with a finite IOR so float transport does not introduce infinities.
 float ModulatedIOR(double relative_ior, double weight);
 
-// Three scalar integrals, not an RGB color.
+// Direct 4-wavelength thin-film power evaluation over a dielectric or conductor substrate.
+SampledSpectrum EvaluateThinFilmDielectric(double cosine,
+                                           const SampledWavelengths& lambda,
+                                           double thickness_um,
+                                           double incident_ior,
+                                           double film_ior,
+                                           double substrate_ior,
+                                           bool from_inside = false);
+
+SampledSpectrum EvaluateThinFilmConductor(double cosine,
+                                          const SampledWavelengths& lambda,
+                                          double thickness_um,
+                                          double incident_ior,
+                                          double film_ior,
+                                          const SampledSpectrum& metal_f0,
+                                          const SampledSpectrum& edge_tint);
+
+// Three scalar integrals, not a color.
 struct GGXAlbedo {
     float reflector;
     float grazing;
@@ -27,8 +43,7 @@ struct GGXAlbedo {
 
 class GGXReflection {
 public:
-    GGXReflection(float roughness, float anisotropy, float relative_ior,
-                  std::shared_ptr<const ThinFilm::Fresnel> film = nullptr, bool preintegrate = true);
+    GGXReflection(float roughness, float anisotropy, float relative_ior, bool preintegrate = true);
     bool IsDelta() const { return delta; }
     Vector3f Sample(const Vector3f& view, const Vector2f& u) const;
     float Pdf(const Vector3f& view, const Vector3f& light) const;
@@ -42,13 +57,6 @@ public:
     float AverageReflectionLoss() const;
     float Fresnel(float cosine) const { return DielectricFresnel(cosine, ior); }
     float AverageFresnel() const { return average_fresnel; }
-    bool HasFilm() const { return bool(film); }
-    Vector3f FilmFresnel(float cosine, bool inside = false) const;
-    Vector3f FilmMetalFresnel(float cosine) const;
-    Vector3f FilmAlbedo(const Vector3f& view, bool metallic = false) const;
-    Vector3f FilmAverageFresnel(bool metallic = false) const;
-    Vector3f FilmInterfaceLoss(const Vector3f& view, bool inside) const;
-    Vector3f FilmAverageInterfaceLoss(bool inside) const;
     Vector3f SampleNormal(const Vector3f& view, const Vector2f& u) const;
     float MaskingWeight(const Vector3f& view, const Vector3f& light) const;
 
@@ -60,15 +68,11 @@ private:
     const GGXReflection* lower = nullptr;
     const GGXReflection* upper = nullptr;
     float blend = 0.0f;
-    // Spatially varying optical parameters use lazily populated shared angular
-    // moment caches; each value object also retains its last queried view.
     bool dynamic = false;
     struct Moments {
         Vector3f albedo{0}; // Packed reflector/grazing/dielectric quadrature moments.
         float edge = 0;
         Vector2f loss{0};
-        Vector3f film_albedo{0}, metal_albedo{0};
-        std::array<Vector3f, 2> film_loss{Vector3f(0), Vector3f(0)};
     };
     Moments Integrand(const Vector3f&, const Vector2f&) const;
     const Moments& Measure(const Vector3f&) const;
@@ -85,27 +89,20 @@ private:
     float ior;
     float average_fresnel;
     bool delta;
-    std::vector<Vector3f> albedo; // Same packed moments; exposed through GGXAlbedo.
+    std::vector<Vector3f> albedo;
     std::vector<float> edge_albedo;
     std::vector<Vector2f> interface_loss;
     mutable Vector2f interface_loss_average = Vector2f(0.0f);
     mutable float reflection_loss_average = 0.0f;
-    std::shared_ptr<const ThinFilm::Fresnel> film;
-    std::vector<Vector3f> film_albedo, film_metal_albedo;
-    std::array<std::vector<Vector3f>, 2> film_loss;
-    mutable std::array<Vector3f, 2> film_loss_average{Vector3f(0), Vector3f(0)};
 };
 
 // Immutable per-material roughness slices. At() returns a lightweight borrowed
 // view: exact local GGX distribution, interpolated directional/average albedos.
-// Keep the table alive for the lifetime of each returned view.
 class GGXRoughnessTable {
 public:
-    GGXRoughnessTable(float roughness, float anisotropy, float ior, bool textured,
-                      std::shared_ptr<const ThinFilm::Fresnel> film = nullptr);
+    GGXRoughnessTable(float roughness, float anisotropy, float ior, bool textured);
     GGXReflection At(float roughness) const&;
     GGXReflection At(float roughness) const&& = delete;
-    // Non-null for constant-roughness tables; callers can borrow directly without copying.
     const GGXReflection* Constant() const { return slices.size() == 1 ? &slices.front() : nullptr; }
 
 private:
@@ -121,17 +118,15 @@ struct InterfaceSample {
     bool delta = false;
 };
 
-// Thick dielectric interface, radiance transport convention. Uses the same
-// anisotropic GGX distribution as reflection. Rough interfaces are single scatter.
 class DielectricInterface {
 public:
     DielectricInterface(const GGXReflection& distribution, double transmitted_over_incident_ior)
         : distribution(distribution), eta(transmitted_over_incident_ior)
     {
     }
-    bool IsDelta() const { return distribution.IsDelta() || eta == 1.0f; }
+    bool IsDelta() const { return distribution.IsDelta() || eta == 1.0; }
     float Fresnel(double cosine) const { return DielectricFresnel(cosine, eta); }
-    float Eta() const { return eta; }
+    float Eta() const { return static_cast<float>(eta); }
     InterfaceSample Sample(const Vector3f& view, const Vector2f& u, float branch) const;
     float Evaluate(const Vector3f& view, const Vector3f& light, float& pdf) const;
 
@@ -140,9 +135,6 @@ private:
     double eta;
 };
 
-// Coupled separable missing-energy approximation. It preserves the two-sided
-// radiance reciprocity relation and closes the R + eta^2 T furnace deficit;
-// it does not reproduce the angular distribution of a microsurface random walk.
 class CompensatedDielectric {
 public:
     CompensatedDielectric(const GGXReflection& distribution, double eta, bool inside)
@@ -164,45 +156,58 @@ private:
 };
 
 struct SheetWeights {
-    Vector3f reflection, transmission;
-    float ReflectionProbability() const;
+    SampledSpectrum reflection{0.0f};
+    SampledSpectrum transmission{0.0f};
+    float ReflectionProbability(const SampledWavelengths& lambda) const;
 };
 
 struct SheetSample {
     Vector3f direction = Vector3f(0.0f);
-    Vector3f value = Vector3f(0.0f);
+    SampledSpectrum value{0.0f};
     float pdf = 0.0f;
     bool delta = false;
 };
 
-// Conditional internal-interface estimator. The returned value*cos/pdf is
-// the full RGB weight; its hidden microfacet proposal is not a local NEE PDF.
-SheetSample SampleFilmInterface(const GGXReflection&, double eta, bool inside, const Vector3f& view, const Vector2f& u,
+struct ThinFilmInterfaceParams {
+    double exterior_ior = 1.0;
+    double film_ior = 1.4;
+    double substrate_ior = 1.5;
+    double thickness_um = 0.0;
+};
+
+// Conditional internal-interface estimator with spectral Airy thin-film interference.
+SheetSample SampleFilmInterface(const GGXReflection& distribution,
+                                double eta,
+                                bool inside,
+                                const ThinFilmInterfaceParams& film,
+                                const SampledWavelengths& lambda,
+                                const Vector3f& view,
+                                const Vector2f& u,
                                 float branch);
 
-// Symmetric thin sheet with the same ambient IOR on both sides. Smooth sheets
-// sum the incoherent Fresnel/absorption series exactly. Rough sheets use a
-// reciprocal GGX kernel folded across the tangent plane, with separable
-// missing-energy compensation; this approximates, not simulates, two rough faces.
 class ThinDielectric {
 public:
-    ThinDielectric(const GGXReflection& distribution, float ior, const Vector3f& color)
-        : distribution(distribution), ior(ior), color(color)
+    ThinDielectric(const GGXReflection& distribution,
+                   float ior,
+                   const SampledSpectrum& color,
+                   const SampledWavelengths& lambda)
+        : distribution(distribution), ior(ior), color(color), lambda(lambda)
     {
     }
     bool IsDelta() const { return distribution.IsDelta() || ior == 1.0f; }
     SheetWeights Weights(float cosine) const;
     SheetSample Sample(const Vector3f& view, const Vector2f& u, float branch) const;
-    Vector3f Evaluate(const Vector3f& view, const Vector3f& light, float& pdf) const;
+    SampledSpectrum Evaluate(const Vector3f& view, const Vector3f& light, float& pdf) const;
 
 private:
     const GGXReflection& distribution;
     float ior;
-    Vector3f color;
+    SampledSpectrum color;
+    SampledWavelengths lambda;
 };
 
-Vector3f EON(const Vector3f& view, const Vector3f& light, float roughness, const Vector3f& color);
-Vector3f EONAlbedo(float cosine, float roughness, const Vector3f& color);
+SampledSpectrum EON(const Vector3f& view, const Vector3f& light, float roughness, const SampledSpectrum& color);
+SampledSpectrum EONAlbedo(float cosine, float roughness, const SampledSpectrum& color);
 
 // Zeltner et al. 2022: normalized LTC lobe and its directional reflectance.
 class Fuzz {
@@ -219,4 +224,4 @@ private:
 };
 
 Vector3f CosineSample(const Vector2f& u);
-}
+} // namespace SurfaceLobes

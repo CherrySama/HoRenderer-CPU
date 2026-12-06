@@ -6,6 +6,7 @@
 #include "Util.hpp"
 #include "Ray.hpp"
 #include "Texture.hpp"
+#include "Spectrum.hpp"
 
 // The caller chooses the normal orientation: face-forward for local shading,
 // outward for transport across a layered boundary.
@@ -40,7 +41,7 @@ struct BSDFSample {
     // Throughput multiplier is value * abs(dot(surface_normal, direction)) / pdf,
     // including discrete Surface events. Null and Nonlocal events instead use
     // value/pdf directly. Evaluate() returns continuous density only.
-    Vector3f value = Vector3f(0.0f);
+    SampledSpectrum value{0.0f};
     // Solid-angle density for continuous Surface events, discrete probability
     // for delta/Null events, or continuation probability for Nonlocal events.
     float pdf = 0.0f;
@@ -52,7 +53,7 @@ struct BSDFSample {
     Vector3f position = Vector3f(0.0f);
     Vector3f geometric_normal = Vector3f(0.0f);
     bool medium_transition = false;
-    int transport_channel = -1;
+    bool wavelength_dependent = false;
 };
 
 class Material {
@@ -61,11 +62,14 @@ public:
     virtual ~Material() = default;
 
     virtual BSDFSample Sample(const Ray& r_in, const Hit_Payload& rec, Sampler& sampler) const = 0;
-    virtual Vector3f Evaluate(const Ray& r_in, const Hit_Payload& rec, const Vector3f& scatter_direction, float& pdf) const = 0;
-    virtual Vector3f Emit(const Ray& r_in, const Hit_Payload& rec, float u, float v) const;
-    virtual Vector3f Emit(const Vector2f& uv) const { return Vector3f(0); }
+    virtual SampledSpectrum Evaluate(const Ray& r_in, const Hit_Payload& rec, const Vector3f& scatter_direction, float& pdf) const = 0;
+    virtual SampledSpectrum Emit(const Ray& r_in, const Hit_Payload& rec, float u, float v) const;
+    virtual SampledSpectrum Emit(const Vector2f& uv, const SampledWavelengths& lambda) const { return SampledSpectrum(0.0f); }
+    virtual Vector3f EmitRGB(const Vector2f& uv) const { return Vector3f(0.0f); }
     virtual bool IsEmit() const { return false; }
     virtual bool SupportsTransmission() const { return false; }
+    virtual bool IsDispersive(const Vector2f& = Vector2f(0)) const { return false; }
+    virtual bool IsPureSpecular(const Vector2f& = Vector2f(0)) const { return false; }
     virtual bool IsThinWalled() const { return false; }
     virtual float Opacity(const Vector2f&) const { return 1.0f; }
     // True if Opacity can be below one anywhere on the surface.
@@ -74,7 +78,7 @@ public:
     // Explicit scene medium bindings take precedence. A null interior is vacuum.
     virtual bool OwnsInteriorMedium() const { return false; }
     virtual std::shared_ptr<Medium> InteriorMedium(const Vector2f& = Vector2f(0)) const { return nullptr; }
-    virtual Vector3f InteriorIOR(const Vector2f& = Vector2f(0)) const { return Vector3f(1.0f); }
+    virtual float InteriorIOR(const Vector2f& = Vector2f(0), float wavelength_nm = 587.6f) const { return 1.0f; }
     virtual float ExteriorIOR() const { return 1.0f; }
     // Optional immutable material variant for the actual surrounding medium.
     virtual std::shared_ptr<Material> InMedium(float exterior_ior) const { return nullptr; }

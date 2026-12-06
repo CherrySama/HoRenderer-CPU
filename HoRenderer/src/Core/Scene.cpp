@@ -142,8 +142,11 @@ void Scene::Clean()
     lights.clear();
     media.clear();
     environment_light.reset();
+    background_color = Vector3f(0.05f);
     lightTable = AliasTable1D();
+    causticLightTable = AliasTable1D();
     light_power.clear();
+    caustic_light_power.clear();
     light_shapes.clear();
     environment_power = 0.0f;
 }
@@ -326,13 +329,17 @@ void Scene::BuildLightTable()
     lightTable = AliasTable1D();
     environment_power = environment_light ? environment_light->GetPower() : 0.0f;
     light_power.resize(lights.size());
+    caustic_light_power.resize(lights.size());
     light_shapes.resize(lights.size());
     for (size_t i = 0; i < lights.size(); i++) {
         light_power[i] = lights[i]->GetPower();
+        caustic_light_power[i] = lights[i]->CastsCaustics() ? light_power[i] : 0.0f;
         light_shapes[i] = lights[i]->GetShape().get();
     }
-    if (!lights.empty())
+    if (!lights.empty()) {
         lightTable = AliasTable1D(light_power);
+        causticLightTable = AliasTable1D(caustic_light_power);
+    }
 }
 
 bool Scene::isHit(const Ray &r, Vector2f t_interval, Hit_Payload &rec) const
@@ -404,9 +411,13 @@ AABB Scene::getBoundingBox() const
     return output_box;
 }
 
-Vector3f Scene::SampleLights(const Ray& r_in, const Hit_Payload& rec, Vector3f& light_direction, float& pdf, Sampler& sampler, const Hittable*& sampled_light_shape) const
+SampledSpectrum Scene::SampleLights(const Ray& r_in, const Hit_Payload& rec, const SampledWavelengths& lambda,
+                                    Vector3f& light_direction, float& light_distance, float& pdf, bool& is_delta_light,
+                                    Sampler& sampler, const Hittable*& sampled_light_shape) const
 {
     sampled_light_shape = nullptr;
+    light_distance = Infinity;
+    is_delta_light = false;
     const bool has_finite_lights = !lights.empty() && lightTable.Sum() > 0.0f;
     const bool has_environment_light = environment_light && environment_power > 0.0f;
     const LightCategoryProbabilities category_probabilities =
@@ -414,24 +425,25 @@ Vector3f Scene::SampleLights(const Ray& r_in, const Hit_Payload& rec, Vector3f& 
 
     if (!has_finite_lights && !has_environment_light) {
         pdf = 0.0f;
-        return Vector3f(0.0f);
+        return SampledSpectrum(0.0f);
     }
 
     if (sampler.random_float() < category_probabilities.environment) {
-        Vector3f radiance = environment_light->Sample(r_in, rec, light_direction, pdf, sampler);
+        SampledSpectrum radiance = environment_light->Sample(r_in, rec, lambda, light_direction, light_distance, pdf, sampler);
         pdf *= category_probabilities.environment;
         return radiance;
     } else if (has_finite_lights) {
         int index = lightTable.Sample(sampler.get_2d_sample());
         if (index < 0 || index >= lights.size()) {
             pdf = 0.0f;
-            return Vector3f(0.0f);
+            return SampledSpectrum(0.0f);
         }
         const Light& light = *lights[index];
         sampled_light_shape = light_shapes[index];
+        is_delta_light = light.IsDeltaLight();
 
         float light_pdf = 0.0f;
-        Vector3f radiance = light.Sample(r_in, rec, light_direction, light_pdf, sampler);
+        SampledSpectrum radiance = light.Sample(r_in, rec, lambda, light_direction, light_distance, light_pdf, sampler);
 
         float light_selection_pdf = light_power[index] / lightTable.Sum();
         pdf = light_pdf * light_selection_pdf * category_probabilities.finite;
@@ -440,10 +452,22 @@ Vector3f Scene::SampleLights(const Ray& r_in, const Hit_Payload& rec, Vector3f& 
     }
 
     pdf = 0.0f;
-    return Vector3f(0.0f);
+    return SampledSpectrum(0.0f);
 }
 
-Vector3f Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &light_rec, float &pdf) const
+const Light* Scene::SampleCausticLight(Sampler& sampler, float& selection_pdf) const
+{
+    selection_pdf = 0.0f;
+    if (lights.empty() || causticLightTable.Sum() <= 0.0f)
+        return nullptr;
+    const int index = causticLightTable.Sample(sampler.get_2d_sample());
+    if (index < 0 || index >= static_cast<int>(lights.size()) || !(caustic_light_power[index] > 0.0f))
+        return nullptr;
+    selection_pdf = caustic_light_power[index] / causticLightTable.Sum();
+    return lights[index].get();
+}
+
+SampledSpectrum Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &light_rec, const SampledWavelengths &lambda, float &pdf) const
 {
     const bool has_finite_lights = !lights.empty() && lightTable.Sum() > 0.0f;
     const bool has_environment_light = environment_light && environment_power > 0.0f;
@@ -452,10 +476,10 @@ Vector3f Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &light_re
 
     if (!has_finite_lights && !has_environment_light) {
         pdf = 0.0f;
-        return Vector3f(0.0f);
+        return SampledSpectrum(0.0f);
     }
 
-    Vector3f radiance(0.0f);
+    SampledSpectrum radiance(0.0f);
     pdf = 0.0f;
 
     if (has_finite_lights) {
@@ -465,7 +489,7 @@ Vector3f Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &light_re
             }
             float light_pdf = 0.0f;
 
-            Vector3f light_radiance = lights[i]->Evaluate(light_ray, light_rec, light_pdf);
+            SampledSpectrum light_radiance = lights[i]->Evaluate(light_ray, light_rec, lambda, light_pdf);
 
             if (light_pdf > 0.0f) {
                 float light_prob = light_power[i] / lightTable.Sum();
@@ -483,17 +507,19 @@ Vector3f Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &light_re
     return radiance;
 }
 
-Vector3f Scene::SampleEnvLight(const Ray &ray) const
+SampledSpectrum Scene::SampleEnvLight(const Ray &ray, const SampledWavelengths &lambda) const
 {
     if (environment_light) {
         Hit_Payload dummy_hit;
         float dummy_pdf;
-        return environment_light->Evaluate(ray, dummy_hit, dummy_pdf);
+        return environment_light->Evaluate(ray, dummy_hit, lambda, dummy_pdf);
     }
-    return Vector3f(0.05f, 0.05f, 0.05f); // default env light color
+    if (glm::compMax(background_color) <= 0.0f)
+        return SampledSpectrum(0.0f);
+    return RGBIlluminantSpectrum(background_color).Sample(lambda);
 }
 
-Vector3f Scene::EvaluateEnvLight(const Ray &ray, float &pdf) const
+SampledSpectrum Scene::EvaluateEnvLight(const Ray &ray, const SampledWavelengths &lambda, float &pdf) const
 {
     if (environment_light) {
         const bool has_finite_lights = !lights.empty() && lightTable.Sum() > 0.0f;
@@ -501,12 +527,21 @@ Vector3f Scene::EvaluateEnvLight(const Ray &ray, float &pdf) const
         const LightCategoryProbabilities category_probabilities =
             GetLightCategoryProbabilities(has_finite_lights, has_environment_light);
         Hit_Payload dummy_hit;
-        Vector3f color = environment_light->Evaluate(ray, dummy_hit, pdf);
+        SampledSpectrum color = environment_light->Evaluate(ray, dummy_hit, lambda, pdf);
         pdf *= category_probabilities.environment;
         return color;
     }
     pdf = 0.0f;
-    return Vector3f(0.05f, 0.05f, 0.05f); // default env light color
+    if (glm::compMax(background_color) <= 0.0f)
+        return SampledSpectrum(0.0f);
+    return RGBIlluminantSpectrum(background_color).Sample(lambda);
+}
+
+Vector3f Scene::SampleEnvLightRGB(const Ray &ray) const
+{
+    if (environment_light)
+        return environment_light->EvaluateRGB(ray);
+    return background_color;
 }
 
 // Update the medium ID

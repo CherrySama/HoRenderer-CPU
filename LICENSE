@@ -34,11 +34,10 @@ Third-Party Notices
    Sheen Using Linearly Transformed Cosines" (2022).
 
 2. pbrt-v4 spectral data (Apache-2.0)
-   `HoRenderer/src/Core/FilmColorimetry.inl` contains CIE 1931 and D65 data from
-   `src/pbrt/util/spectrum.cpp` in pbrt-v4 (revision b4ce9687e6c695f5582997c61b0c66cf064bdb4a,
-   https://github.com/mmp/pbrt-v4), Copyright (c) 1998-2020 Matt Pharr,
-   Wenzel Jakob, and Greg Humphreys, resampled at 5 nm intervals into normalized
-   linear-sRGB integration weights.
+   `HoRenderer/src/Core/SpectralTables.inl` contains CIE 1931 2-degree observer
+   and CIE D65 data from `src/pbrt/util/spectrum.cpp` in pbrt-v4 (revision
+   b4ce9687e6c695f5582997c61b0c66cf064bdb4a, https://github.com/mmp/pbrt-v4),
+   Copyright (c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 
 Both components above are licensed under the Apache License, Version 2.0:
 

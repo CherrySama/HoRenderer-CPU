@@ -1,19 +1,51 @@
 /*
 	Created by Yinghao He on 2025-05-15
 */
+#include <string>
+#include <string_view>
+
 #include "Core/Util.hpp"
 #include "Core/RendererScene.hpp"
 #include "Core/Renderer.hpp"
 
+namespace {
 
-int main() {
+RenderSetup BuildNamedScene(std::string_view name)
+{
+    if (name == "prism")   return RendererScene::SpectralPrism();
+    if (name == "monkey")  return RendererScene::DispersiveMonkey();
+    if (name == "water")   return RendererScene::WaterCornellBox();
+    if (name == "cornell") return RendererScene::CornellBox();
+    if (name == "bunny")   return RendererScene::HeterogeneousBunny();
+    if (name == "hill")    return RendererScene::SpaichingenHill();
+    if (name == "mclaren") return RendererScene::McLaren();
+    throw std::invalid_argument("Unknown scene '" + std::string(name) +
+                                "' (expected: prism, monkey, water, cornell, bunny, hill, mclaren)");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
     srand(static_cast<unsigned int>(time(nullptr)));
 
     try {
-        // Renderer renderer(RendererScene::HeterogeneousBunny());
-        // Renderer renderer(RendererScene::CornellBox());
-        // Renderer renderer(RendererScene::SpaichingenHill());
-        Renderer renderer(RendererScene::McLaren());
+        RendererOptions options;
+        options.scene_name = "water"; // Default interactive scene
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--retina") {
+                options.max_auto_hidpi_pixels = 0; // Use full native Retina framebuffer resolution
+            } else if (arg == "--no-save") {
+                options.save_on_exit = false;
+            } else if (arg == "--width" && i + 1 < argc) {
+                options.override_width = std::max(64, std::stoi(argv[++i]));
+            } else {
+                options.scene_name = std::string(arg);
+            }
+        }
+
+        Renderer renderer(BuildNamedScene(options.scene_name), options);
         renderer.Run();
     } catch (const std::exception& error) {
         std::cerr << "Renderer startup failed: " << error.what() << std::endl;

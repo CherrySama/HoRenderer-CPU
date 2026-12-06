@@ -13,6 +13,8 @@
     Scenes: cornell mclaren hill bunny (default: all)
 */
 #include "Core/RendererScene.hpp"
+#include "Core/ProgressiveImage.hpp"
+#include "Common/ImageExport.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +43,9 @@ const std::map<std::string, SceneEntry>& Scenes()
         {"mclaren", {RendererScene::McLaren, 32}},
         {"hill", {RendererScene::SpaichingenHill, 32}},
         {"bunny", {RendererScene::HeterogeneousBunny, 8}},
+        {"prism", {RendererScene::SpectralPrism, 32}},
+        {"monkey", {RendererScene::DispersiveMonkey, 32}},
+        {"water", {RendererScene::WaterCornellBox, 32}},
     };
     return scenes;
 }
@@ -109,6 +114,7 @@ Comparison Compare(const Image& a, const Image& b)
 int main(int argc, char** argv)
 {
     int spp_override = 0, threads = 0;
+    bool save_oidn = false, save_png = false;
     std::string out_dir = "build/bench", baseline_dir;
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
@@ -121,6 +127,8 @@ int main(int argc, char** argv)
         else if (arg == "--threads") threads = std::stoi(next());
         else if (arg == "--out") out_dir = next();
         else if (arg == "--baseline") baseline_dir = next();
+        else if (arg == "--oidn") save_oidn = true;
+        else if (arg == "--png") save_png = true;
         else if (Scenes().count(arg)) names.push_back(arg);
         else {
             std::cerr << "unknown argument: " << arg << '\n';
@@ -128,7 +136,7 @@ int main(int argc, char** argv)
         }
     }
     if (names.empty())
-        for (const auto& [name, entry] : Scenes()) names.push_back(name);
+        names = {"bunny", "cornell", "hill", "mclaren"};
     std::filesystem::create_directories(out_dir);
 
     bool regression = false;
@@ -146,17 +154,30 @@ int main(int argc, char** argv)
         setup.integrator->RenderImage(*setup.camera, *setup.scene, *setup.sampler, 0);
 
         std::vector<double> sum(size_t(w) * h * 3, 0.0);
+        std::unique_ptr<ProgressiveImage> denoiser =
+            save_oidn ? std::make_unique<ProgressiveImage>(w, h, setup.integrator->GetNumThreads()) : nullptr;
         const auto start = std::chrono::steady_clock::now();
         for (int s = 0; s < spp; ++s) {
             setup.integrator->RenderImage(*setup.camera, *setup.scene, *setup.sampler, s);
             const float* rgb = setup.integrator->GetFloatPixels();
             for (size_t k = 0; k < sum.size(); ++k) sum[k] += rgb[k];
+            if (denoiser)
+                denoiser->AddSample(rgb, setup.integrator->GetAlbedoPixels(), setup.integrator->GetNormalPixels());
         }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
         Image image{w, h, std::vector<float>(sum.size())};
         for (size_t i = 0; i < sum.size(); ++i) image.rgb[i] = float(sum[i] / spp);
         WritePfm(out_dir + "/" + name + ".pfm", image);
+        if (save_png)
+            WritePNG16BitTonemapped(out_dir + "/" + name + ".png", w, h, image.rgb.data());
+        if (denoiser) {
+            const float* den = denoiser->ResolveDenoised();
+            Image oidn_img{w, h, std::vector<float>(den, den + sum.size())};
+            WritePfm(out_dir + "/" + name + "-oidn.pfm", oidn_img);
+            if (save_png)
+                WritePNG16BitTonemapped(out_dir + "/" + name + "-oidn.png", w, h, oidn_img.rgb.data());
+        }
 
         std::ostringstream line;
         line << std::left << std::setw(8) << name << std::right << std::setw(5) << w << 'x' << std::left << std::setw(5) << h

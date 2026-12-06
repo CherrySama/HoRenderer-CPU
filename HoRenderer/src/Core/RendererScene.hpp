@@ -8,9 +8,12 @@
 
 namespace RendererScene {
     RenderSetup CornellBox();
-
     RenderSetup HeterogeneousBunny();
-
     RenderSetup SpaichingenHill();
     RenderSetup McLaren();
+
+    // Spectral dispersion & caustic showcase scenes
+    RenderSetup SpectralPrism();
+    RenderSetup DispersiveMonkey();
+    RenderSetup WaterCornellBox();
 }

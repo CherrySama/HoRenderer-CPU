@@ -13,6 +13,7 @@ public:
     std::string getTexturePath(const std::string& filename) const;
     std::string getModelPath(const std::string& filename) const;
     std::string getEnvBGPath(const std::string& filename) const;
+    std::string getOutputPath(const std::string& filename) const;
 
 private:
     FileManager();

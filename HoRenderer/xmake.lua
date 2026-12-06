@@ -16,7 +16,7 @@ local function add_core_dependencies()
         add_includedirs(path.join(oidn, "include"))
         add_linkdirs(path.join(oidn, "lib"))
         add_rpathdirs(path.join(oidn, "lib"))
-        add_links("OpenImageDenoise")
+        add_links("OpenImageDenoise", "z")
     else
         add_packages("oidn")
     end

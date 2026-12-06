@@ -13,14 +13,24 @@
 
 GLuint CreateTextureRGB32F(int w, int h);
 
+class ProgressiveImage;
+
+struct RendererOptions {
+    std::string scene_name = "render";
+    bool save_on_exit = true;
+    int max_auto_hidpi_pixels = 960 * 960; // ~0.92 MP pixel budget across aspect ratios; <= 0 uses full Retina
+    int override_width = 0;                // > 0 forces exact render width
+};
+
 class Renderer {
 public:
-    explicit Renderer(RenderSetup setup);
+    explicit Renderer(RenderSetup setup, RendererOptions options = {});
     ~Renderer();
 
     bool WindowInit();
     bool PipelineConfiguration();
     void Run();
+    std::string SaveHighQualityImage(ProgressiveImage& image) const;
 
 public:
     RenderPass displayPass;
@@ -37,6 +47,9 @@ private:
     void CleanupOpenGLResources();
 
     GLFWwindow* window = nullptr;
+    RendererOptions options;
+    bool request_save_snapshot = false;
+    bool request_toggle_denoise = false;
     int width;
     int height;
 };

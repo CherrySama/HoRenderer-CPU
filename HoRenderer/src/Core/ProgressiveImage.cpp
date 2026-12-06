@@ -6,7 +6,8 @@
 #include <string>
 
 ProgressiveImage::ProgressiveImage(int width, int height, int threads)
-    : radiance(size_t(width) * height * 3), albedo(radiance.size()), normal(radiance.size()),
+    : img_width(width), img_height(height),
+      radiance(size_t(width) * height * 3), oidn_color(radiance.size()), albedo(radiance.size()), normal(radiance.size()),
       clean_albedo(radiance.size()), clean_normal(radiance.size()), denoised(radiance.size()),
       device(oidn::newDevice(oidn::DeviceType::CPU))
 {
@@ -29,7 +30,7 @@ ProgressiveImage::ProgressiveImage(int width, int height, int threads)
     CheckDenoiser();
 
     filter = device.newFilter("RT");
-    filter.setImage("color", radiance.data(), oidn::Format::Float3, width, height);
+    filter.setImage("color", oidn_color.data(), oidn::Format::Float3, width, height);
     filter.setImage("albedo", clean_albedo.data(), oidn::Format::Float3, width, height);
     filter.setImage("normal", clean_normal.data(), oidn::Format::Float3, width, height);
     filter.setImage("output", denoised.data(), oidn::Format::Float3, width, height);
@@ -46,6 +47,19 @@ void ProgressiveImage::CheckDenoiser()
         throw std::runtime_error(std::string("OIDN: ") + (message ? message : "unknown error"));
 }
 
+void ProgressiveImage::RunDenoiser()
+{
+    if (samples == 0 || denoised_samples == samples)
+        return;
+    albedo_filter.execute();
+    CheckDenoiser();
+    normal_filter.execute();
+    CheckDenoiser();
+    filter.execute();
+    CheckDenoiser();
+    denoised_samples = samples;
+}
+
 void ProgressiveImage::AddSample(const float* rgb, const float* sample_albedo, const float* sample_normal)
 {
     const float weight = 1.f / ++samples;
@@ -53,20 +67,46 @@ void ProgressiveImage::AddSample(const float* rgb, const float* sample_albedo, c
         radiance[k] += (rgb[k] - radiance[k]) * weight;
         albedo[k] += (sample_albedo[k] - albedo[k]) * weight;
         normal[k] += (sample_normal[k] - normal[k]) * weight;
+        // Keep running spectral mean unclamped so negative CIE->sRGB observer lobes
+        // cancel unbiasedly across samples; clamp only the display/denoiser HDR buffer.
+        oidn_color[k] = radiance[k] > 0.0f ? radiance[k] : 0.0f;
     }
-    // Early feedback at powers of two, then update every 16 samples.
-    display_updated = (samples <= 16 && (samples & (samples - 1)) == 0) || samples % 16 == 0;
-    if (display_updated) {
-        albedo_filter.execute();
-        CheckDenoiser();
-        normal_filter.execute();
-        CheckDenoiser();
-        filter.execute();
-        CheckDenoiser();
+
+    if (!denoise_enabled || samples < 16) {
+        // Show live unfiltered spectral convergence on every early sample so volumetric
+        // dispersion colors appear immediately at frame 1 without low-spp denoiser smearing.
+        display_updated = true;
+    } else if (samples == 16 || samples % 16 == 0) {
+        RunDenoiser();
+        display_updated = true;
+    } else {
+        display_updated = false;
     }
+}
+
+const float* ProgressiveImage::ResolveDenoised()
+{
+    if (samples == 0)
+        return oidn_color.data();
+    RunDenoiser();
+    return denoised.data();
+}
+
+void ProgressiveImage::SetDenoiseEnabled(bool enabled)
+{
+    if (denoise_enabled == enabled)
+        return;
+    denoise_enabled = enabled;
+    if (denoise_enabled && samples >= 4)
+        RunDenoiser();
+    display_updated = true;
 }
 
 const float* ProgressiveImage::DisplayPixels() const
 {
-    return denoised.data();
+    if (denoise_enabled && denoised_samples > 0 && samples >= 16)
+        return denoised.data();
+    if (denoise_enabled && denoised_samples == samples && denoised_samples > 0)
+        return denoised.data();
+    return oidn_color.data();
 }

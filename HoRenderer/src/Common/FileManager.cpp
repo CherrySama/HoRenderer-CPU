@@ -142,3 +142,10 @@ std::string FileManager::getModelPath(const std::string& filename) const {
 std::string FileManager::getEnvBGPath(const std::string& filename) const {
     return (std::filesystem::path(projectRoot) / "assets" / "scenes" / filename).generic_string();
 }
+
+std::string FileManager::getOutputPath(const std::string& filename) const {
+    const std::filesystem::path out_dir = std::filesystem::path(projectRoot) / "output";
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    return (out_dir / filename).generic_string();
+}

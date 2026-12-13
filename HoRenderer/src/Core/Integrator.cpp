@@ -64,6 +64,56 @@ void Integrator::write_radiance(int u, int v, const Vector3f& radiance)
     float_pixels[offset + 2] = sanitize_radiance(radiance.b);
 }
 
+namespace {
+
+enum class BounceAction { Continue, FreeBounce, Terminate };
+
+struct PathState {
+    // Primary spectral radiance & transport state.
+    SampledSpectrum total_radiance{0.0f};
+    SampledSpectrum path_throughput{1.0f};
+    double roulette_eta_scale = 1.0;
+    Ray current_ray;
+
+    // MIS state from previous non-null scattering vertex.
+    bool never_scattered = true;
+    bool last_event_was_delta = false;
+    float last_pdf = 0.0f;
+    Vector3f last_scatter_position{0.0f};
+
+    // Denoiser AOV state.
+    PixelAov* aov = nullptr;
+    bool aov_pending = false;
+    Vector3f aov_tint{1.0f};
+    bool has_volume_aov_fallback = false;
+    Vector3f volume_aov_fallback{0.0f};
+
+    // Caustic prefix state (E -> S* -> D / V): deferred exact spectral product.
+    bool use_caustics = false;
+    bool on_specular_prefix = true;
+    SpecularSpectralPrefix specular_prefix{};
+    bool had_non_delta_scatter = false;
+    bool bounced_specular_since_non_delta = false;
+    Vector3f* caustic_rgb_out = nullptr;
+
+    void RecordNonDeltaScatter()
+    {
+        never_scattered = false;
+        on_specular_prefix = false;
+        had_non_delta_scatter = true;
+        bounced_specular_since_non_delta = false;
+    }
+
+    void RecordSpecularBounce()
+    {
+        never_scattered = false;
+        if (had_non_delta_scatter)
+            bounced_specular_since_non_delta = true;
+    }
+};
+
+} // namespace
+
 SampledSpectrum Integrator::VolumeIntegrator(const Ray& r,
                                              SampledWavelengths& lambda,
                                              int max_depth,
@@ -76,75 +126,295 @@ SampledSpectrum Integrator::VolumeIntegrator(const Ray& r,
     if (max_depth <= 0)
         return SampledSpectrum(0.0f);
 
-    bool aov_pending = aov != nullptr;
-    Vector3f aov_tint(1.0f);
-    bool has_volume_aov_fallback = false;
-    Vector3f volume_aov_fallback(0.0f);
-
-    // Caustic prefix state: tracks non-dispersive specular prefix (E -> S* -> D / V)
-    // so photon wavelengths project directly through CIE 1931 XYZ without gamut clipping.
-    const bool use_caustics = caustic_rgb_out != nullptr &&
-                              (photon_mapper.HasSurfacePhotons() || photon_mapper.HasBeams());
-    bool on_specular_prefix = true;
-    Vector3f specular_prefix_rgb(1.0f);
-    bool had_non_delta_scatter = false;
-    bool bounced_specular_since_non_delta = false;
-
-    SampledSpectrum total_radiance(0.0f);
-    SampledSpectrum path_throughput(1.0f);
-    double roulette_eta_scale = 1.0;
-    Ray current_ray = r;
-    bool never_scattered = true;
-    bool last_event_was_delta = false;
-    float last_pdf = 0.0f;
-    Vector3f last_scatter_position = r.origin();
+    PathState state;
+    state.current_ray = r;
+    state.last_scatter_position = r.origin();
+    state.aov = aov;
+    state.aov_pending = (aov != nullptr);
+    state.caustic_rgb_out = caustic_rgb_out;
+    state.use_caustics = caustic_rgb_out != nullptr &&
+                         (photon_mapper.HasSurfacePhotons() || photon_mapper.HasBeams());
 
     static thread_local MediumTracker medium_tracker;
     medium_tracker.Reset(world, initial_medium_id, lambda);
-    std::shared_ptr<Material> material_variant;
 
-    auto HitLight = [](const Hit_Payload& hit) -> bool {
-        return hit.mat && hit.mat->IsEmit();
+    auto connect_volume_beams = [&](float t_surface, int current_medium_id, const Medium* medium) {
+        if (!state.use_caustics || !photon_mapper.HasBeams() || !medium || current_medium_id < 0 || !state.on_specular_prefix)
+            return;
+        const bool exact_direct = state.specular_prefix.valid && !lambda.SecondaryTerminated();
+        const Vector3f beam_rgb = photon_mapper.EstimateBeamRadianceRGB(
+            state.current_ray, t_surface, current_medium_id, medium,
+            exact_direct ? &state.specular_prefix : nullptr);
+        if (glm::compMax(glm::abs(beam_rgb)) > 0.0f) {
+            if (exact_direct)
+                *state.caustic_rgb_out += beam_rgb;
+            else
+                state.total_radiance +=
+                    state.path_throughput * RGBIlluminantSpectrum(glm::max(beam_rgb, Vector3f(0.0f))).Sample(lambda);
+        }
     };
-    auto HitMediumBoundary = [](const Hit_Payload& hit) -> bool {
-        return hit.interior_medium_id != hit.exterior_medium_id;
+
+    auto connect_surface_caustics = [&](const Hit_Payload& surface_hit, const VertexBSDF& bsdf) {
+        if (!state.use_caustics || !photon_mapper.HasSurfacePhotons() ||
+            surface_hit.mat->IsPureSpecular(surface_hit.uv))
+            return;
+        const float r_scale = state.on_specular_prefix ? 1.0f : 2.0f;
+        const bool exact_direct = state.on_specular_prefix && state.specular_prefix.valid && !lambda.SecondaryTerminated();
+        const Vector3f surf_caustic = photon_mapper.EstimateSurfaceCausticRGB(
+            state.current_ray, surface_hit, r_scale, &bsdf,
+            exact_direct ? &state.specular_prefix : nullptr);
+        if (glm::compMax(glm::abs(surf_caustic)) > 0.0f) {
+            if (exact_direct)
+                *state.caustic_rgb_out += surf_caustic;
+            else
+                state.total_radiance +=
+                    state.path_throughput * RGBIlluminantSpectrum(glm::max(surf_caustic, Vector3f(0.0f))).Sample(lambda);
+        }
+    };
+
+    auto handle_medium_scatter = [&](const MediumSample& medium_sample,
+                                     int current_medium_id,
+                                     const Medium* medium,
+                                     bool did_segment_volume_nee) -> BounceAction {
+        const Vector3f scatter_pos = medium_sample.position;
+        state.path_throughput *= medium_sample.weight;
+        const float max_throughput = state.path_throughput.ActiveMax(lambda);
+        if (max_throughput <= Epsilon || !state.path_throughput.IsFinite())
+            return BounceAction::Terminate;
+        state.RecordNonDeltaScatter();
+
+        if (state.aov_pending) {
+            state.aov->albedo = state.aov_tint * medium->GetAlbedoRGB(scatter_pos);
+            state.aov->normal = -glm::normalize(state.current_ray.direction());
+            state.aov_pending = false;
+        }
+
+        if (!did_segment_volume_nee) {
+            state.total_radiance += state.path_throughput * EstimateVolumeDirectLighting(
+                state.current_ray, scatter_pos, lambda, world, sampler, current_medium_id, *medium);
+        }
+
+        Vector3f new_direction;
+        float phase_pdf = 0.0f;
+        const Vector2f phase_sample = sampler.get_2d_sample();
+        const PhaseFunction* phase_func = medium->GetPhaseFunction();
+        phase_func->Sample(-state.current_ray.direction(), phase_sample, new_direction, phase_pdf);
+        if (!(phase_pdf > Epsilon))
+            return BounceAction::Terminate;
+
+        const float phase_value = phase_func->Evaluate(-state.current_ray.direction(), new_direction);
+        state.path_throughput *= phase_value / phase_pdf;
+        state.current_ray = Ray(scatter_pos, glm::normalize(new_direction));
+        state.last_scatter_position = scatter_pos;
+        state.last_pdf = phase_pdf;
+        state.last_event_was_delta = false;
+        return BounceAction::Continue;
+    };
+
+    auto handle_surface_hit = [&](Hit_Payload& surface_hit,
+                                  TransportContext& transport_ctx,
+                                  const MediumSample& medium_sample,
+                                  float t_surface,
+                                  int current_medium_id,
+                                  const Medium* medium) -> BounceAction {
+        state.path_throughput *= medium_sample.weight;
+        if (medium && state.on_specular_prefix && state.specular_prefix.valid)
+            state.specular_prefix.AddHomogeneousSegment(medium, t_surface, medium_sample.pdf);
+        if (state.aov_pending && medium && !state.never_scattered)
+            state.aov_tint *= medium->DeterministicTintRGB(t_surface);
+
+        if (surface_hit.mat && surface_hit.mat->IsEmit()) {
+            const bool handled_by_caustics =
+                state.use_caustics && state.had_non_delta_scatter && state.bounced_specular_since_non_delta;
+            if (!handled_by_caustics) {
+                float mis_weight = 1.0f;
+                const SampledSpectrum emission =
+                    surface_hit.mat->Emit(state.current_ray, surface_hit, surface_hit.uv.x, surface_hit.uv.y);
+                if (!state.never_scattered && !state.last_event_was_delta) {
+                    float light_pdf = 0.0f;
+                    world.EvaluateLights(Ray(state.last_scatter_position, state.current_ray.direction()),
+                                         surface_hit, lambda, light_pdf);
+                    if (light_pdf > Epsilon)
+                        mis_weight = PowerHeuristic(state.last_pdf, light_pdf, 2);
+                }
+                state.total_radiance += state.path_throughput * mis_weight * emission;
+            }
+        }
+
+        if (surface_hit.interior_medium_id != surface_hit.exterior_medium_id && !surface_hit.mat) {
+            medium_tracker.CrossBoundary(world, state.current_ray, surface_hit, lambda);
+            state.current_ray = Ray::SpawnRay(surface_hit.p, state.current_ray.direction(), surface_hit.geometric_normal);
+            return BounceAction::FreeBounce;
+        }
+
+        MaterialAov surface_aov;
+        if (state.aov_pending || (state.use_caustics && state.on_specular_prefix))
+            surface_aov = surface_hit.mat->Aov(surface_hit);
+        if (state.aov_pending) {
+            state.aov->albedo = state.aov_tint * surface_aov.albedo;
+            state.aov->normal = surface_hit.mat->GetSurfaceNormal(surface_hit);
+        }
+
+        const VertexBSDF bsdf = surface_hit.mat->GetBSDF(state.current_ray, surface_hit, transport_ctx);
+        surface_hit.lambda = lambda;
+
+        connect_surface_caustics(surface_hit, bsdf);
+
+        std::shared_ptr<Medium> transmitted_medium_owned;
+        const Medium* transmitted_medium =
+            medium_tracker.TransmittedMedium(world, state.current_ray, surface_hit, &transmitted_medium_owned);
+        const SampledSpectrum direct_lighting =
+            EstimateDirectLighting(state.current_ray, surface_hit, lambda, world, sampler, current_medium_id,
+                                   medium, transmitted_medium, &bsdf);
+        state.total_radiance += state.path_throughput * direct_lighting;
+
+        const BSDFSample bsdf_sample = bsdf.Sample(sampler);
+        if (bsdf_sample.wavelength_dependent)
+            lambda.TerminateSecondary();
+        if (state.aov_pending && bsdf_sample.event != BSDFEvent::Null) {
+            if (surface_aov.specular)
+                state.aov_tint *= surface_aov.tint;
+            else
+                state.aov_pending = false;
+        }
+        if (bsdf_sample.event == BSDFEvent::Null) {
+            if (bsdf_sample.pdf <= 0.0f)
+                return BounceAction::Terminate;
+            state.path_throughput *= bsdf_sample.value / bsdf_sample.pdf;
+            state.current_ray = Ray::SpawnRay(surface_hit.p, bsdf_sample.direction, surface_hit.geometric_normal);
+            return BounceAction::FreeBounce;
+        }
+
+        const bool is_specular_bounce =
+            bsdf_sample.delta ||
+            (bsdf_sample.event == BSDFEvent::Nonlocal && surface_hit.mat->SupportsTransmission());
+
+        if (bsdf_sample.event == BSDFEvent::Nonlocal) {
+            if (!(bsdf_sample.pdf > 0.0f))
+                return BounceAction::Terminate;
+            state.path_throughput *= bsdf_sample.value / bsdf_sample.pdf;
+            if (bsdf_sample.medium_transition) {
+                const double eta = medium_tracker.CrossBoundary(world, state.current_ray, surface_hit, lambda);
+                if (state.on_specular_prefix && state.specular_prefix.valid)
+                    state.specular_prefix.MultiplyScalar(static_cast<float>(1.0 / (eta * eta)));
+            }
+            if (state.on_specular_prefix && state.specular_prefix.valid)
+                state.specular_prefix.AddTint(surface_aov.tint);
+            state.current_ray = Ray::SpawnRay(bsdf_sample.position, bsdf_sample.direction,
+                                              bsdf_sample.geometric_normal);
+            state.last_scatter_position = bsdf_sample.position;
+            state.last_pdf = 0.0f;
+            state.last_event_was_delta = true;
+            if (is_specular_bounce)
+                state.RecordSpecularBounce();
+            else
+                state.RecordNonDeltaScatter();
+            return BounceAction::Continue;
+        }
+
+        const Vector3f scatter_direction = bsdf_sample.direction;
+        const float bsdf_pdf = bsdf_sample.pdf;
+        const SampledSpectrum brdf = bsdf_sample.value;
+        if (!(bsdf_pdf > Epsilon))
+            return BounceAction::Terminate;
+
+        const Vector3f view_direction = -glm::normalize(state.current_ray.direction());
+        if (!surface_hit.mat->IsScatteringDirectionValid(surface_hit, view_direction, scatter_direction))
+            return BounceAction::Terminate;
+        const bool is_transmission =
+            (glm::dot(scatter_direction, surface_hit.geometric_normal) *
+             glm::dot(-state.current_ray.direction(), surface_hit.geometric_normal)) < 0.0f;
+
+        if (is_transmission) {
+            const float cos_theta =
+                std::abs(glm::dot(surface_hit.mat->GetSurfaceNormal(surface_hit), scatter_direction));
+            const SampledSpectrum step_w = brdf * (cos_theta / bsdf_pdf);
+            state.path_throughput *= step_w;
+            if (state.on_specular_prefix && is_specular_bounce && state.specular_prefix.valid) {
+                if (step_w.MinComponentValue() == step_w.MaxComponentValue())
+                    state.specular_prefix.MultiplyScalar(step_w[0]);
+                else {
+                    state.specular_prefix.MultiplyScalar(step_w.Average());
+                    state.specular_prefix.AddTint(surface_aov.tint);
+                }
+            }
+            if (!surface_hit.mat->IsThinWalled()) {
+                const double eta = medium_tracker.CrossBoundary(world, state.current_ray, surface_hit, lambda);
+                state.roulette_eta_scale *= eta * eta;
+            }
+        } else {
+            const float cos_theta =
+                std::max(0.0f, glm::dot(surface_hit.mat->GetSurfaceNormal(surface_hit), scatter_direction));
+            const SampledSpectrum step_w = brdf * (cos_theta / bsdf_pdf);
+            state.path_throughput *= step_w;
+            if (state.on_specular_prefix && is_specular_bounce && state.specular_prefix.valid) {
+                if (step_w.MinComponentValue() == step_w.MaxComponentValue())
+                    state.specular_prefix.MultiplyScalar(step_w[0]);
+                else
+                    state.specular_prefix.AddTint(surface_aov.tint);
+            }
+        }
+
+        state.current_ray = Ray::SpawnRay(surface_hit.p, scatter_direction, surface_hit.geometric_normal);
+        state.last_pdf = bsdf_pdf;
+        state.last_scatter_position = surface_hit.p;
+        state.last_event_was_delta = bsdf_sample.delta;
+        if (is_specular_bounce)
+            state.RecordSpecularBounce();
+        else
+            state.RecordNonDeltaScatter();
+        return BounceAction::Continue;
+    };
+
+    auto handle_environment_escape = [&](const MediumSample& medium_sample) {
+        state.path_throughput *= medium_sample.weight;
+        const bool need_env_mis = !state.never_scattered && !state.last_event_was_delta;
+        const EnvLightEval env = world.EvaluateEnvLightFull(state.current_ray, lambda, need_env_mis, state.aov_pending);
+        float mis_weight = 1.0f;
+        if (need_env_mis && env.pdf > Epsilon)
+            mis_weight = PowerHeuristic(state.last_pdf, env.pdf);
+
+        state.total_radiance += state.path_throughput * mis_weight * env.radiance;
+        if (state.aov_pending) {
+            const Vector3f env_rgb = glm::clamp(env.rgb, Vector3f(0.0f), Vector3f(1.0f));
+            if (state.has_volume_aov_fallback && glm::compMax(env_rgb) <= 0.0f) {
+                state.aov->albedo = state.volume_aov_fallback;
+                state.aov->normal = -glm::normalize(r.direction());
+            } else {
+                state.aov->albedo = state.aov_tint * env_rgb;
+                if (state.never_scattered)
+                    state.aov->normal = Vector3f(0.0f);
+            }
+            state.aov_pending = false;
+        }
     };
 
     for (int bounce = 0; bounce < max_depth; ++bounce) {
         Hit_Payload surface_hit;
-        const bool hit_surface = world.isHit(current_ray, Vector2f(Epsilon, Infinity), surface_hit);
+        const bool hit_surface = world.isHit(state.current_ray, Vector2f(Epsilon, Infinity), surface_hit);
         surface_hit.scene_transport = true;
+        TransportContext transport_ctx;
         if (hit_surface)
-            medium_tracker.PrepareSurfaceHit(world, surface_hit, lambda, material_variant);
+            transport_ctx = medium_tracker.ResolveContext(world, surface_hit, lambda);
         surface_hit.lambda = lambda;
         const float t_surface = hit_surface ? surface_hit.t : Infinity;
 
         const int current_medium_id = medium_tracker.CurrentMediumId();
-        auto medium = medium_tracker.CurrentMedium();
+        const Medium* medium = medium_tracker.CurrentMedium();
 
-        // Volumetric caustic Photon Beams (L -> S+ -> V -> S* -> E) along [0, t_surface].
-        if (use_caustics && photon_mapper.HasBeams() && medium && current_medium_id >= 0 && on_specular_prefix) {
-            const Vector3f beam_rgb =
-                photon_mapper.EstimateBeamRadianceRGB(current_ray, t_surface, current_medium_id, medium.get());
-            if (glm::compMax(glm::abs(beam_rgb)) > 0.0f) {
-                if (!lambda.SecondaryTerminated())
-                    *caustic_rgb_out += specular_prefix_rgb * beam_rgb;
-                else
-                    total_radiance += path_throughput * RGBIlluminantSpectrum(glm::max(beam_rgb, Vector3f(0.0f))).Sample(lambda);
-            }
-        }
+        connect_volume_beams(t_surface, current_medium_id, medium);
 
-        // Unbiased truncated-exponential single-scattering NEE across finite homogeneous volume segments:
-        // eliminates low-optical-depth Bernoulli miss variance while keeping free-flight multi-scatter exact.
+        // Unbiased truncated-exponential single-scattering NEE across finite homogeneous volume segments.
         bool did_segment_volume_nee = false;
-        if (medium && medium->IsHomogeneous() && std::isfinite(t_surface) && t_surface > Epsilon) {
-            const SampledSpectrum sigma_s_seg = medium->GetSigmaS(current_ray.origin(), lambda);
-            const SampledSpectrum sigma_t_seg = medium->GetSigmaT(current_ray.origin(), lambda);
-            const float sigma_ref = sigma_t_seg.ActiveAverage(lambda);
-            if (!sigma_s_seg.IsZero() && sigma_ref > Epsilon) {
-                if (aov_pending && !has_volume_aov_fallback) {
-                    volume_aov_fallback = aov_tint * medium->GetAlbedoRGB(current_ray.origin());
-                    has_volume_aov_fallback = true;
+        SampledSpectrum cached_sigma_s{0.0f}, cached_sigma_t{0.0f};
+        const bool has_homog_coeffs =
+            medium && medium_tracker.GetHomogeneousCoeffs(lambda, cached_sigma_s, cached_sigma_t);
+        if (has_homog_coeffs && std::isfinite(t_surface) && t_surface > Epsilon) {
+            const float sigma_ref = cached_sigma_t.ActiveAverage(lambda);
+            if (!cached_sigma_s.IsZero() && sigma_ref > Epsilon) {
+                if (state.aov_pending && !state.has_volume_aov_fallback) {
+                    state.volume_aov_fallback = state.aov_tint * medium->GetAlbedoRGB(state.current_ray.origin());
+                    state.has_volume_aov_fallback = true;
                 }
                 const float p_scat = -std::expm1(-sigma_ref * t_surface);
                 if (p_scat > 1e-6f) {
@@ -153,266 +423,55 @@ SampledSpectrum Integrator::VolumeIntegrator(const Ray& r,
                     const float t_nee = std::min(t_surface - Epsilon, -std::log1p(-u_t * p_scat) / sigma_ref);
                     if (t_nee > 0.0f) {
                         const float pdf_t = (sigma_ref * std::exp(-sigma_ref * t_nee)) / p_scat;
-                        const SampledSpectrum seg_weight = (Exp(-sigma_t_seg * t_nee) * sigma_s_seg) / pdf_t;
+                        const SampledSpectrum seg_weight = (Exp(-cached_sigma_t * t_nee) * cached_sigma_s) / pdf_t;
                         const SampledSpectrum vol_nee = EstimateVolumeDirectLighting(
-                            current_ray, current_ray.at(t_nee), lambda, world, sampler, current_medium_id, *medium);
-                        total_radiance += path_throughput * seg_weight * vol_nee;
+                            state.current_ray, state.current_ray.at(t_nee), lambda, world, sampler,
+                            current_medium_id, *medium);
+                        state.total_radiance += state.path_throughput * seg_weight * vol_nee;
                     }
                 }
             }
         }
 
         MediumSample medium_sample;
-        if (medium)
-            medium_sample = medium->Sample(current_ray, t_surface, lambda, sampler);
+        if (medium) {
+            medium_sample = has_homog_coeffs
+                ? medium->SampleCached(state.current_ray, t_surface, lambda, sampler, cached_sigma_s, cached_sigma_t)
+                : medium->Sample(state.current_ray, t_surface, lambda, sampler);
+        }
 
+        BounceAction action = BounceAction::Terminate;
         if (medium_sample.scattered) {
-            const Vector3f scatter_pos = medium_sample.position;
-            path_throughput *= medium_sample.weight;
-            const float max_throughput = path_throughput.ActiveMax(lambda);
-            if (max_throughput <= Epsilon || !path_throughput.IsFinite())
-                break;
-            never_scattered = false;
-            on_specular_prefix = false;
-            had_non_delta_scatter = true;
-            bounced_specular_since_non_delta = false;
-
-            if (aov_pending) {
-                aov->albedo = aov_tint * medium->GetAlbedoRGB(scatter_pos);
-                aov->normal = -glm::normalize(current_ray.direction());
-                aov_pending = false;
-            }
-
-            if (!did_segment_volume_nee) {
-                total_radiance += path_throughput * EstimateVolumeDirectLighting(
-                    current_ray, scatter_pos, lambda, world, sampler, current_medium_id, *medium);
-            }
-
-            Vector3f new_direction;
-            float phase_pdf = 0.0f;
-            const Vector2f phase_sample = sampler.get_2d_sample();
-            auto phase_func = medium->GetPhaseFunction();
-            phase_func->Sample(-current_ray.direction(), phase_sample, new_direction, phase_pdf);
-
-            if (phase_pdf > Epsilon) {
-                const float phase_value = phase_func->Evaluate(-current_ray.direction(), new_direction);
-                path_throughput *= phase_value / phase_pdf;
-                current_ray = Ray(scatter_pos, glm::normalize(new_direction));
-                last_scatter_position = scatter_pos;
-                last_pdf = phase_pdf;
-                last_event_was_delta = false;
-            } else {
-                break;
-            }
+            action = handle_medium_scatter(medium_sample, current_medium_id, medium, did_segment_volume_nee);
         } else if (hit_surface) {
-            path_throughput *= medium_sample.weight;
-            if (medium && on_specular_prefix && medium_sample.pdf > 0.0f)
-                specular_prefix_rgb *= medium->DeterministicTintRGB(t_surface) / medium_sample.pdf;
-            if (aov_pending && medium && !never_scattered)
-                aov_tint *= medium->DeterministicTintRGB(t_surface);
-
-            if (HitLight(surface_hit)) {
-                const bool handled_by_caustics =
-                    use_caustics && had_non_delta_scatter && bounced_specular_since_non_delta;
-                if (!handled_by_caustics) {
-                    float mis_weight = 1.0f;
-                    const SampledSpectrum emission =
-                        surface_hit.mat->Emit(current_ray, surface_hit, surface_hit.uv.x, surface_hit.uv.y);
-                    if (!never_scattered && !last_event_was_delta) {
-                        float light_pdf = 0.0f;
-                        world.EvaluateLights(Ray(last_scatter_position, current_ray.direction()),
-                                             surface_hit, lambda, light_pdf);
-                        if (light_pdf > Epsilon)
-                            mis_weight = PowerHeuristic(last_pdf, light_pdf, 2);
-                    }
-                    total_radiance += path_throughput * mis_weight * emission;
-                }
-            }
-
-            if (HitMediumBoundary(surface_hit) && !surface_hit.mat) {
-                medium_tracker.CrossBoundary(world, current_ray, surface_hit, lambda);
-                current_ray = Ray::SpawnRay(surface_hit.p, current_ray.direction(), surface_hit.geometric_normal);
-                --bounce;
-                continue;
-            } else {
-                MaterialAov surface_aov;
-                if (aov_pending || (use_caustics && on_specular_prefix))
-                    surface_aov = surface_hit.mat->Aov(surface_hit);
-                if (aov_pending) {
-                    aov->albedo = aov_tint * surface_aov.albedo;
-                    aov->normal = surface_hit.mat->GetSurfaceNormal(surface_hit);
-                }
-
-                // Surface caustics (L -> S+ -> D -> S* -> E and indirect L -> S+ -> D -> D -> E).
-                if (use_caustics && photon_mapper.HasSurfacePhotons() &&
-                    !surface_hit.mat->IsPureSpecular(surface_hit.uv)) {
-                    const float r_scale = on_specular_prefix ? 1.0f : 2.0f;
-                    const Vector3f surf_caustic =
-                        photon_mapper.EstimateSurfaceCausticRGB(current_ray, surface_hit, r_scale);
-                    if (glm::compMax(glm::abs(surf_caustic)) > 0.0f) {
-                        if (on_specular_prefix && !lambda.SecondaryTerminated())
-                            *caustic_rgb_out += specular_prefix_rgb * surf_caustic;
-                        else
-                            total_radiance += path_throughput *
-                                              RGBIlluminantSpectrum(glm::max(surf_caustic, Vector3f(0.0f))).Sample(lambda);
-                    }
-                }
-
-                const auto transmitted_medium = medium_tracker.TransmittedMedium(world, current_ray, surface_hit);
-                const SampledSpectrum direct_lighting =
-                    EstimateDirectLighting(current_ray, surface_hit, lambda, world, sampler, current_medium_id,
-                                           medium.get(), transmitted_medium.get());
-                total_radiance += path_throughput * direct_lighting;
-
-                const BSDFSample bsdf_sample = surface_hit.mat->Sample(current_ray, surface_hit, sampler);
-                if (bsdf_sample.wavelength_dependent)
-                    lambda.TerminateSecondary();
-                if (aov_pending && bsdf_sample.event != BSDFEvent::Null) {
-                    if (surface_aov.specular)
-                        aov_tint *= surface_aov.tint;
-                    else
-                        aov_pending = false;
-                }
-                if (bsdf_sample.event == BSDFEvent::Null) {
-                    if (bsdf_sample.pdf <= 0.0f)
-                        break;
-                    path_throughput *= bsdf_sample.value / bsdf_sample.pdf;
-                    current_ray = Ray::SpawnRay(surface_hit.p, bsdf_sample.direction, surface_hit.geometric_normal);
-                    --bounce;
-                    continue;
-                }
-
-                const bool is_specular_bounce =
-                    bsdf_sample.delta ||
-                    (bsdf_sample.event == BSDFEvent::Nonlocal && surface_hit.mat->SupportsTransmission());
-
-                if (bsdf_sample.event == BSDFEvent::Nonlocal) {
-                    if (!(bsdf_sample.pdf > 0.0f))
-                        break;
-                    path_throughput *= bsdf_sample.value / bsdf_sample.pdf;
-                    if (bsdf_sample.medium_transition) {
-                        const double eta = medium_tracker.CrossBoundary(world, current_ray, surface_hit, lambda);
-                        if (on_specular_prefix)
-                            specular_prefix_rgb *= static_cast<float>(1.0 / (eta * eta));
-                    }
-                    if (on_specular_prefix)
-                        specular_prefix_rgb *= surface_aov.tint;
-                    current_ray = Ray::SpawnRay(bsdf_sample.position, bsdf_sample.direction,
-                                                bsdf_sample.geometric_normal);
-                    last_scatter_position = bsdf_sample.position;
-                    last_pdf = 0.0f;
-                    last_event_was_delta = true;
-                    never_scattered = false;
-                    if (is_specular_bounce) {
-                        if (had_non_delta_scatter)
-                            bounced_specular_since_non_delta = true;
-                    } else {
-                        on_specular_prefix = false;
-                        had_non_delta_scatter = true;
-                        bounced_specular_since_non_delta = false;
-                    }
-                } else {
-                    const Vector3f scatter_direction = bsdf_sample.direction;
-                    const float bsdf_pdf = bsdf_sample.pdf;
-                    const SampledSpectrum brdf = bsdf_sample.value;
-
-                    if (bsdf_pdf > Epsilon) {
-                        const Vector3f view_direction = -glm::normalize(current_ray.direction());
-                        if (!surface_hit.mat->IsScatteringDirectionValid(surface_hit, view_direction, scatter_direction))
-                            break;
-                        const bool is_transmission =
-                            (glm::dot(scatter_direction, surface_hit.geometric_normal) *
-                             glm::dot(-current_ray.direction(), surface_hit.geometric_normal)) < 0.0f;
-
-                        if (is_transmission) {
-                            const float cos_theta =
-                                std::abs(glm::dot(surface_hit.mat->GetSurfaceNormal(surface_hit), scatter_direction));
-                            const SampledSpectrum step_w = brdf * (cos_theta / bsdf_pdf);
-                            path_throughput *= step_w;
-                            if (on_specular_prefix && is_specular_bounce) {
-                                // Smooth dielectric refraction: step_w carries 1/eta^2 and optional surface tint.
-                                if (step_w.MinComponentValue() == step_w.MaxComponentValue())
-                                    specular_prefix_rgb *= Vector3f(step_w[0]);
-                                else
-                                    specular_prefix_rgb *= surface_aov.tint * step_w.Average();
-                            }
-                            if (!surface_hit.mat->IsThinWalled()) {
-                                const double eta = medium_tracker.CrossBoundary(world, current_ray, surface_hit, lambda);
-                                roulette_eta_scale *= eta * eta;
-                            }
-                        } else {
-                            const float cos_theta =
-                                std::max(0.0f, glm::dot(surface_hit.mat->GetSurfaceNormal(surface_hit), scatter_direction));
-                            const SampledSpectrum step_w = brdf * (cos_theta / bsdf_pdf);
-                            path_throughput *= step_w;
-                            if (on_specular_prefix && is_specular_bounce) {
-                                if (step_w.MinComponentValue() == step_w.MaxComponentValue())
-                                    specular_prefix_rgb *= Vector3f(step_w[0]);
-                                else
-                                    specular_prefix_rgb *= surface_aov.tint;
-                            }
-                        }
-
-                        current_ray = Ray::SpawnRay(surface_hit.p, scatter_direction, surface_hit.geometric_normal);
-                        last_pdf = bsdf_pdf;
-                        last_scatter_position = surface_hit.p;
-                        last_event_was_delta = bsdf_sample.delta;
-                        never_scattered = false;
-                        if (is_specular_bounce) {
-                            if (had_non_delta_scatter)
-                                bounced_specular_since_non_delta = true;
-                        } else {
-                            on_specular_prefix = false;
-                            had_non_delta_scatter = true;
-                            bounced_specular_since_non_delta = false;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
+            action = handle_surface_hit(surface_hit, transport_ctx, medium_sample, t_surface, current_medium_id, medium);
         } else {
-            path_throughput *= medium_sample.weight;
-            float mis_weight = 1.0f;
-            if (!never_scattered && !last_event_was_delta) {
-                float env_pdf = 0.0f;
-                world.EvaluateEnvLight(current_ray, lambda, env_pdf);
-                if (env_pdf > Epsilon)
-                    mis_weight = PowerHeuristic(last_pdf, env_pdf);
-            }
-
-            const SampledSpectrum background = world.SampleEnvLight(current_ray, lambda);
-            total_radiance += path_throughput * mis_weight * background;
-            if (aov_pending) {
-                const Vector3f env_rgb = glm::clamp(world.SampleEnvLightRGB(current_ray), Vector3f(0.0f), Vector3f(1.0f));
-                if (has_volume_aov_fallback && glm::compMax(env_rgb) <= 0.0f) {
-                    aov->albedo = volume_aov_fallback;
-                    aov->normal = -glm::normalize(r.direction());
-                } else {
-                    aov->albedo = aov_tint * env_rgb;
-                    if (never_scattered)
-                        aov->normal = Vector3f(0.0f);
-                }
-                aov_pending = false;
-            }
+            handle_environment_escape(medium_sample);
             break;
         }
 
+        if (action == BounceAction::Terminate)
+            break;
+        if (action == BounceAction::FreeBounce) {
+            --bounce;
+            continue;
+        }
+
         if (bounce >= 3) {
-            const float max_component = path_throughput.ActiveMax(lambda);
+            const float max_component = state.path_throughput.ActiveMax(lambda);
             const float survival_prob = static_cast<float>(
-                std::min(medium_sample.scattered ? 1.0 : 0.95, double(max_component) * roulette_eta_scale));
+                std::min(medium_sample.scattered ? 1.0 : 0.95, double(max_component) * state.roulette_eta_scale));
             if (survival_prob <= Epsilon || !std::isfinite(survival_prob))
                 break;
             if (sampler.random_float() > survival_prob)
                 break;
-            path_throughput /= survival_prob;
-            if (on_specular_prefix)
-                specular_prefix_rgb /= survival_prob;
+            state.path_throughput /= survival_prob;
+            if (state.on_specular_prefix && state.specular_prefix.valid)
+                state.specular_prefix.MultiplyScalar(1.0f / survival_prob);
         }
     }
 
-    return total_radiance;
+    return state.total_radiance;
 }
 
 SampledSpectrum Integrator::EstimateDirectLighting(const Ray& r_in,
@@ -422,7 +481,8 @@ SampledSpectrum Integrator::EstimateDirectLighting(const Ray& r_in,
                                                    Sampler& sampler,
                                                    int current_medium_id,
                                                    const Medium* current_medium,
-                                                   const Medium* transmitted_medium)
+                                                   const Medium* transmitted_medium,
+                                                   const VertexBSDF* vertex_bsdf)
 {
     SampledSpectrum direct_lighting(0.0f);
     const Vector3f V = -glm::normalize(r_in.direction());
@@ -454,7 +514,9 @@ SampledSpectrum Integrator::EstimateDirectLighting(const Ray& r_in,
 
         if (shadow_transmittance.ActiveMax(lambda) > Epsilon) {
             float brdf_pdf = 0.0f;
-            const SampledSpectrum brdf = rec.mat->Evaluate(r_in, rec, light_direction, brdf_pdf);
+            const SampledSpectrum brdf = (vertex_bsdf && vertex_bsdf->Valid())
+                ? vertex_bsdf->Evaluate(light_direction, brdf_pdf)
+                : rec.mat->Evaluate(r_in, rec, light_direction, brdf_pdf);
             if (brdf_pdf > Epsilon && !brdf.IsZero()) {
                 const float mis_weight = is_delta_light ? 1.0f : PowerHeuristic(light_pdf, brdf_pdf);
                 const float cos_theta = is_light_transmission
@@ -503,7 +565,7 @@ SampledSpectrum Integrator::EstimateVolumeDirectLighting(const Ray& current_ray,
     if (!(shadow_transmittance.ActiveMax(lambda) > Epsilon))
         return SampledSpectrum(0.0f);
 
-    auto phase_func = medium.GetPhaseFunction();
+    const PhaseFunction* phase_func = medium.GetPhaseFunction();
     const float phase_value = phase_func->Evaluate(-current_ray.direction(), light_direction);
     const float phase_pdf = phase_func->Pdf(-current_ray.direction(), light_direction);
     if (!(phase_pdf > Epsilon))

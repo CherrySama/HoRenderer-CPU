@@ -5,9 +5,16 @@
 
 #include "Util.hpp"
 #include "Hittable.hpp"
+#include <unordered_map>
 
 class Light;
 class InfiniteAreaLight;
+
+struct EnvLightEval {
+    SampledSpectrum radiance{0.0f};
+    Vector3f rgb{0.0f};
+    float pdf = 0.0f;
+};
 
 
 class AliasTable1D {
@@ -57,7 +64,7 @@ public:
     void AddLights(std::shared_ptr<Light> light);
     void AddMedium(std::shared_ptr<Medium> medium);
     void AddEnvLight(std::shared_ptr<InfiniteAreaLight> env_light);
-    void SetBackgroundColor(const Vector3f& rgb) { background_color = glm::max(rgb, Vector3f(0.0f)); }
+    void SetBackgroundColor(const Vector3f& rgb);
     const std::vector<std::shared_ptr<Hittable>> GetObjects() const;
     const std::vector<std::shared_ptr<Light>> &GetLights() const;
     const std::shared_ptr<Medium>& GetMedium(int medium_id) const;
@@ -82,6 +89,7 @@ public:
     SampledSpectrum EvaluateLights(const Ray &light_ray, const Hit_Payload &light_rec, const SampledWavelengths &lambda, float &pdf) const;
     SampledSpectrum SampleEnvLight(const Ray &ray, const SampledWavelengths &lambda) const;
     SampledSpectrum EvaluateEnvLight(const Ray &ray, const SampledWavelengths &lambda, float &pdf) const;
+    EnvLightEval EvaluateEnvLightFull(const Ray &ray, const SampledWavelengths &lambda, bool need_pdf, bool need_rgb) const;
     Vector3f SampleEnvLightRGB(const Ray &ray) const;
 
     // Media Management
@@ -106,6 +114,10 @@ private:
     std::vector<float> light_power;
     std::vector<float> caustic_light_power;
     std::vector<const Hittable*> light_shapes;
+    std::unordered_map<const Hittable*, size_t> light_shape_to_index;
+    bool unique_light_shapes = true;
     float environment_power = 0.0f;
     Vector3f background_color{0.05f};
+    RGBIlluminantSpectrum background_spec{};
+    bool background_spec_ready = false;
 };

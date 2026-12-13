@@ -1,3 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
 HoRenderer/assets/scenes/*.hdr filter=lfs diff=lfs merge=lfs -text
+HoRenderer/assets/scenes/rooftop_night_4k.hdr -filter -diff -merge -text

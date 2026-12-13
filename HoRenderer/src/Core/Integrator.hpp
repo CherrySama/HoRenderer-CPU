@@ -10,6 +10,8 @@
 #include "Spectrum.hpp"
 #include "PhotonMapper.hpp"
 
+class VertexBSDF;
+
 // Denoiser guide features of one camera path: first non-specular hit,
 // following smooth mirrors/dielectrics (OIDN recommendation).
 struct PixelAov {
@@ -52,7 +54,8 @@ public:
                                            Sampler& sampler,
                                            int current_medium_id,
                                            const Medium* current_medium = nullptr,
-                                           const Medium* transmitted_medium = nullptr);
+                                           const Medium* transmitted_medium = nullptr,
+                                           const VertexBSDF* vertex_bsdf = nullptr);
 
     SampledSpectrum EstimateVolumeDirectLighting(const Ray& current_ray,
                                                  const Vector3f& scatter_pos,

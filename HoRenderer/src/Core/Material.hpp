@@ -7,6 +7,9 @@
 #include "Ray.hpp"
 #include "Texture.hpp"
 #include "Spectrum.hpp"
+#include <cstddef>
+#include <new>
+#include <utility>
 
 // The caller chooses the normal orientation: face-forward for local shading,
 // outward for transport across a layered boundary.
@@ -56,10 +59,115 @@ struct BSDFSample {
     bool wavelength_dependent = false;
 };
 
+struct TransportContext {
+    SampledWavelengths* lambda = nullptr;
+    float exterior_ior = 0.0f; // > 0 overrides Material::ExteriorIOR() with exact surrounding medium IOR
+    float interior_ior = 0.0f; // > 0 overrides Material::InteriorIOR() with explicit/frozen interior IOR
+    const Medium* incident_medium = nullptr;
+    bool scene_transport = true;
+};
+
+// Stack-allocated per-vertex BSDF closure: built once per surface hit and reused across
+// NEE Evaluate(), path Sample(), and caustic photon gather EvaluateAtWavelengths().
+class VertexBSDF {
+public:
+    static constexpr size_t kStorageSize = 2048;
+    static constexpr size_t kStorageAlign = 16;
+
+    struct Ops {
+        void (*destroy)(void*);
+        void (*move)(void* dst, void* src);
+        SampledSpectrum (*evaluate)(const void*, const Vector3f&, float&);
+        SampledSpectrum (*evaluate_at_wl)(const void*, const Vector3f&, const SampledWavelengths&, float&);
+        BSDFSample (*sample)(const void*, Sampler&);
+    };
+
+    VertexBSDF() = default;
+    ~VertexBSDF() { Reset(); }
+    VertexBSDF(const VertexBSDF&) = delete;
+    VertexBSDF& operator=(const VertexBSDF&) = delete;
+    VertexBSDF(VertexBSDF&& other) noexcept
+    {
+        if (other.ops) {
+            other.ops->move(storage, other.storage);
+            ops = other.ops;
+            other.ops->destroy(other.storage);
+            other.ops = nullptr;
+        }
+    }
+    VertexBSDF& operator=(VertexBSDF&& other) noexcept
+    {
+        if (this != &other) {
+            Reset();
+            if (other.ops) {
+                other.ops->move(storage, other.storage);
+                ops = other.ops;
+                other.ops->destroy(other.storage);
+                other.ops = nullptr;
+            }
+        }
+        return *this;
+    }
+
+    template <typename T, typename... Args>
+    T& Emplace(const Ops* vtable, Args&&... args)
+    {
+        static_assert(sizeof(T) <= kStorageSize, "VertexBSDF storage too small");
+        static_assert(alignof(T) <= kStorageAlign, "VertexBSDF alignment too small");
+        Reset();
+        T* ptr = new (storage) T(std::forward<Args>(args)...);
+        ops = vtable;
+        return *ptr;
+    }
+
+    void Reset()
+    {
+        if (ops) {
+            ops->destroy(storage);
+            ops = nullptr;
+        }
+    }
+
+    bool Valid() const { return ops != nullptr; }
+
+    SampledSpectrum Evaluate(const Vector3f& scatter_direction, float& pdf) const
+    {
+        if (!ops) {
+            pdf = 0.0f;
+            return SampledSpectrum(0.0f);
+        }
+        return ops->evaluate(storage, scatter_direction, pdf);
+    }
+
+    SampledSpectrum EvaluateAtWavelengths(const Vector3f& scatter_direction,
+                                          const SampledWavelengths& photon_lambda,
+                                          float& pdf) const
+    {
+        if (!ops) {
+            pdf = 0.0f;
+            return SampledSpectrum(0.0f);
+        }
+        return ops->evaluate_at_wl(storage, scatter_direction, photon_lambda, pdf);
+    }
+
+    BSDFSample Sample(Sampler& sampler) const
+    {
+        if (!ops)
+            return BSDFSample{};
+        return ops->sample(storage, sampler);
+    }
+
+private:
+    alignas(kStorageAlign) std::byte storage[kStorageSize]{};
+    const Ops* ops = nullptr;
+};
+
 class Material {
 public:
     Material() = default;
     virtual ~Material() = default;
+
+    virtual VertexBSDF GetBSDF(const Ray& r_in, const Hit_Payload& rec, TransportContext& ctx) const = 0;
 
     virtual BSDFSample Sample(const Ray& r_in, const Hit_Payload& rec, Sampler& sampler) const = 0;
     virtual SampledSpectrum Evaluate(const Ray& r_in, const Hit_Payload& rec, const Vector3f& scatter_direction, float& pdf) const = 0;
@@ -78,10 +186,10 @@ public:
     // Explicit scene medium bindings take precedence. A null interior is vacuum.
     virtual bool OwnsInteriorMedium() const { return false; }
     virtual std::shared_ptr<Medium> InteriorMedium(const Vector2f& = Vector2f(0)) const { return nullptr; }
+    // Fast non-owning lookup when the interior medium is spatially constant and owned by the material.
+    virtual const Medium* ConstInteriorMedium() const { return nullptr; }
     virtual float InteriorIOR(const Vector2f& = Vector2f(0), float wavelength_nm = 587.6f) const { return 1.0f; }
     virtual float ExteriorIOR() const { return 1.0f; }
-    // Optional immutable material variant for the actual surrounding medium.
-    virtual std::shared_ptr<Material> InMedium(float exterior_ior) const { return nullptr; }
     // Albedo/specular classification for denoiser auxiliary buffers.
     virtual MaterialAov Aov(const Hit_Payload&) const { return {}; }
     // The integrator's cosine measure must use the same normal as the BSDF.

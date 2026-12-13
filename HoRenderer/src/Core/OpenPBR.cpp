@@ -176,11 +176,12 @@ float BaseRoughness(float r, float c, float coat_weight)
     return glm::mix(r, broadened, coat_weight);
 }
 
-float BaseIOR(const OpenPBRParameters& p, const Vector2f& uv = Vector2f(0))
+float BaseIOR(const OpenPBRParameters& p, const Vector2f& uv = Vector2f(0), float exterior_ior_override = 0.0f)
 {
+    const float ext = exterior_ior_override > 0.0f ? exterior_ior_override : p.exterior_ior;
     const float specular_ior = p.SpecularIOR(uv), coat_ior = p.CoatIOR(uv);
     const float ratio = specular_ior / coat_ior;
-    const float eta = glm::mix(specular_ior / p.exterior_ior, std::max(ratio, 1.0f / ratio), p.coat_weight.value);
+    const float eta = glm::mix(specular_ior / ext, std::max(ratio, 1.0f / ratio), p.coat_weight.value);
     return SurfaceLobes::ModulatedIOR(eta, p.SpecularWeight(uv));
 }
 
@@ -194,9 +195,11 @@ struct ResolvedLobe {
 void ResolveBaseInto(ResolvedLobe& out,
                      const OpenPBRParameters& p,
                      const Vector2f& uv,
-                     const SurfaceLobes::GGXRoughnessTable& table)
+                     const SurfaceLobes::GGXRoughnessTable& table,
+                     float exterior_ior,
+                     const SurfaceLobes::GGXReflection* ext_cached = nullptr)
 {
-    if (!p.HasVaryingBaseOptics()) {
+    if (!p.HasVaryingBaseOptics() && exterior_ior == p.exterior_ior) {
         if (const auto* constant = table.Constant()) {
             out.ptr = constant;
             return;
@@ -207,18 +210,25 @@ void ResolveBaseInto(ResolvedLobe& out,
         out.ptr = &*out.owned;
         return;
     }
+    if (ext_cached) {
+        out.ptr = ext_cached;
+        return;
+    }
     const float r = BaseRoughness(glm::clamp(p.specular_roughness.Evaluate(uv), 0.0f, 1.0f),
                                   glm::clamp(p.coat_roughness.Evaluate(uv), 0.0f, 1.0f), p.coat_weight.value);
-    out.owned.emplace(r, glm::clamp(p.specular_roughness_anisotropy.Evaluate(uv), 0.0f, 1.0f), BaseIOR(p, uv), false);
+    out.owned.emplace(r, glm::clamp(p.specular_roughness_anisotropy.Evaluate(uv), 0.0f, 1.0f),
+                      BaseIOR(p, uv, exterior_ior), false);
     out.ptr = &*out.owned;
 }
 
 void ResolveCoatInto(ResolvedLobe& out,
                      const OpenPBRParameters& p,
                      const Vector2f& uv,
-                     const SurfaceLobes::GGXRoughnessTable& table)
+                     const SurfaceLobes::GGXRoughnessTable& table,
+                     float exterior_ior,
+                     const SurfaceLobes::GGXReflection* ext_cached = nullptr)
 {
-    if (!p.HasVaryingCoatOptics()) {
+    if (!p.HasVaryingCoatOptics() && exterior_ior == p.exterior_ior) {
         if (const auto* constant = table.Constant()) {
             out.ptr = constant;
             return;
@@ -228,9 +238,13 @@ void ResolveCoatInto(ResolvedLobe& out,
         out.ptr = &*out.owned;
         return;
     }
+    if (ext_cached) {
+        out.ptr = ext_cached;
+        return;
+    }
     const float r = glm::clamp(p.coat_roughness.Evaluate(uv), 0.0f, 1.0f);
     out.owned.emplace(r, glm::clamp(p.coat_roughness_anisotropy.Evaluate(uv), 0.0f, 1.0f),
-                      p.CoatIOR(uv) / p.exterior_ior, false);
+                      p.CoatIOR(uv) / exterior_ior, false);
     out.ptr = &*out.owned;
 }
 
@@ -282,6 +296,7 @@ struct ShadingPoint {
     bool has_coat = false, has_fuzz = false, has_metal = false, has_opaque = false, has_subsurface = false;
     bool has_film = false, layered_glass = false, dispersive = false;
     double film_exterior = 1.0, film_ior = 1.4, film_substrate = 1.5, film_thickness = 0.0;
+    float exterior_ior = 1.0f;
     float coat_reflection_weight = 0.0f;
     std::array<float, LobeCount> probability{};
 
@@ -296,8 +311,17 @@ struct ShadingPoint {
                  bool front_face,
                  const SampledWavelengths& in_lambda,
                  const glm::mat3& to_coat = glm::mat3(1),
-                 float frozen_interior_ior = 0.0f)
-        : p(p), lambda(in_lambda), controls(p, uv, lambda), v(v), to_coat(to_coat), coat_view(to_coat * v)
+                 float frozen_interior_ior = 0.0f,
+                 float in_exterior_ior = 0.0f,
+                 const SurfaceLobes::GGXReflection* ext_base_cached = nullptr,
+                 const SurfaceLobes::GGXReflection* ext_coat_cached = nullptr)
+        : p(p),
+          lambda(in_lambda),
+          controls(p, uv, lambda),
+          v(v),
+          to_coat(to_coat),
+          coat_view(to_coat * v),
+          exterior_ior(in_exterior_ior > 0.0f ? in_exterior_ior : p.exterior_ior)
     {
         opaque_dielectric_weight = (1.0f - controls.metalness) * (1.0f - controls.transmission_weight);
         glass_weight = (1.0f - controls.metalness) * controls.transmission_weight;
@@ -314,11 +338,11 @@ struct ShadingPoint {
         layered_glass = (has_coat || HasFilm(p)) && glass_weight > 0.0f;
         coat_reflection_weight = p.coat_weight.value * (layered_glass ? 1.0f - glass_weight : 1.0f);
 
-        ResolveBaseInto(base_lobe, p, uv, base_table);
+        ResolveBaseInto(base_lobe, p, uv, base_table, exterior_ior, ext_base_cached);
         const auto& base = Base();
 
         if (has_coat)
-            ResolveCoatInto(coat_lobe, p, uv, coat_table);
+            ResolveCoatInto(coat_lobe, p, uv, coat_table, exterior_ior, ext_coat_cached);
 
         if (has_fuzz) {
             to_fuzz = FuzzTransform(to_coat, p.coat_weight.value);
@@ -338,7 +362,7 @@ struct ShadingPoint {
         }
 
         if (has_film) {
-            film_exterior = glm::mix(p.exterior_ior, controls.coat_ior, p.coat_weight.value);
+            film_exterior = glm::mix(exterior_ior, controls.coat_ior, p.coat_weight.value);
             film_substrate =
                 film_exterior * SurfaceLobes::ModulatedIOR(p.SpecularIOR(uv) / film_exterior, controls.specular_weight);
             film_ior = std::max(1e-4f, p.thin_film_ior.Evaluate(uv));
@@ -413,7 +437,7 @@ struct ShadingPoint {
 
         if (has_coat && (has_opaque || has_metal) && controls.coat_darkening > 0.0f) {
             const auto& coat = Coat();
-            const float coat_eta = controls.coat_ior / p.exterior_ior;
+            const float coat_eta = controls.coat_ior / exterior_ior;
             const float kr = 1.0f - (1.0f - coat.AverageFresnel()) / (coat_eta * coat_eta);
             const float ks = coat_view.z > 0.0f ? coat.Fresnel(coat_view.z) : 0.0f;
             const float rd = glm::mix(1.0f, controls.specular_roughness, base.Fresnel(v.z));
@@ -447,16 +471,18 @@ struct ShadingPoint {
             transmission_tint = p.transmission_depth == 0.0f ? p.transmission_color.EvaluateAlbedo(uv, lambda)
                                                              : SampledSpectrum(1.0f);
             if (p.geometry_thin_walled) {
-                const float thin_ior = dispersive ? p.InteriorIOR(uv, lambda.Hero()) : BaseIOR(p, uv) * p.exterior_ior;
-                sheet.emplace(base, thin_ior / p.exterior_ior, p.transmission_color.EvaluateAlbedo(uv, lambda), lambda);
+                const float thin_ior = dispersive ? p.InteriorIOR(uv, lambda.Hero(), exterior_ior)
+                                                  : BaseIOR(p, uv, exterior_ior) * exterior_ior;
+                sheet.emplace(base, thin_ior / exterior_ior, p.transmission_color.EvaluateAlbedo(uv, lambda), lambda);
                 const auto weights = sheet->Weights(v.z);
                 probability[TransmissionLobe] =
                     glass_weight * (specular_tint * weights.reflection + weights.transmission).ActiveMax(lambda);
             } else {
                 const float active_ior = frozen_interior_ior > 0.0f
                     ? frozen_interior_ior
-                    : (dispersive ? p.InteriorIOR(uv, lambda.Hero()) : 0.0f);
-                const double base_eta = active_ior > 0.0f ? double(active_ior) / p.exterior_ior : double(BaseIOR(p, uv));
+                    : (dispersive ? p.InteriorIOR(uv, lambda.Hero(), exterior_ior) : 0.0f);
+                const double base_eta = active_ior > 0.0f ? double(active_ior) / exterior_ior
+                                                          : double(BaseIOR(p, uv, exterior_ior));
                 glass.emplace(base, front_face ? base_eta : 1.0 / base_eta, !front_face);
                 const float glass_fresnel = glass->Fresnel(v.z);
                 probability[TransmissionLobe] =
@@ -485,7 +511,7 @@ struct ShadingPoint {
     {
         if (!has_coat)
             return SampledSpectrum(1.0f - fuzz_e);
-        const float eta = controls.coat_ior / p.exterior_ior;
+        const float eta = controls.coat_ior / exterior_ior;
         const float eta2 = eta * eta;
         const float lc = (to_coat * l).z;
         const float cv = std::sqrt(std::max(1e-8f, 1.0f - (1.0f - coat_view.z * coat_view.z) / eta2));
@@ -583,6 +609,35 @@ struct ShadingPoint {
         return total;
     }
 
+    bool IsSimpleOpaqueDielectric() const
+    {
+        return !has_coat && !has_fuzz && !has_metal && !has_film && glass_weight == 0.0f && !has_subsurface;
+    }
+
+    SampledSpectrum EvaluateOpaqueDielectricAtWavelengths(const Vector3f& l,
+                                                          const Vector2f& uv,
+                                                          bool front_face,
+                                                          const SampledWavelengths& photon_lambda) const
+    {
+        if (l.z <= 0.0f)
+            return SampledSpectrum(0.0f);
+        SampledSpectrum substrate(0.0f);
+        if (controls.base_weight > 0.0f) {
+            const SampledSpectrum ph_color = p.base_color.EvaluateAlbedo(uv, photon_lambda);
+            substrate += diffuse_weight * SurfaceLobes::EON(v, l, controls.diffuse_roughness, ph_color);
+        }
+        if (has_opaque && controls.specular_weight > 0.0f) {
+            const float vh = glm::clamp(glm::dot(v, glm::normalize(v + l)), 0.0f, 1.0f);
+            const auto& base = Base();
+            const SampledSpectrum ph_spec_tint = (!front_face && !p.geometry_thin_walled)
+                ? SampledSpectrum(1.0f)
+                : p.specular_color.EvaluateAlbedo(uv, photon_lambda);
+            substrate += (opaque_dielectric_weight * ph_spec_tint * (base.Fresnel(vh) * dielectric_comp)) *
+                         base.Evaluate(v, l);
+        }
+        return substrate;
+    }
+
     SampledSpectrum DeltaValue(const Vector3f& l, float& mass) const
     {
         SampledSpectrum value(0.0f);
@@ -634,13 +689,202 @@ struct ShadingPoint {
     }
 };
 
-std::atomic<uint64_t> next_variant_cache_id{1};
+struct OpenPBRVertexState {
+    const OpenPBR* mat = nullptr;
+    const OpenPBRParameters* params = nullptr;
+    const SurfaceLobes::GGXRoughnessTable* base_table = nullptr;
+    const SurfaceLobes::GGXRoughnessTable* coat_table = nullptr;
+    const LayeredDielectric* layered_transmission = nullptr;
+    Ray ray;
+    Hit_Payload hit;
+    ShadingFrame frame;
+    Vector3f view{0.0f};
+    Vector3f v{0.0f};
+    float opacity = 1.0f;
+    bool is_coat_mixture = false;
+    std::optional<ShadingPoint> point;
+
+    OpenPBRVertexState(const OpenPBR* mat,
+                       const OpenPBRParameters& params,
+                       const SurfaceLobes::GGXRoughnessTable& base_table,
+                       const SurfaceLobes::GGXRoughnessTable& coat_table,
+                       const SurfaceLobes::GGXReflection* ext_base_cached,
+                       const SurfaceLobes::GGXReflection* ext_coat_cached,
+                       const LayeredDielectric* layered_transmission,
+                       bool is_coat_mixture,
+                       const Ray& ray,
+                       const Hit_Payload& hit,
+                       TransportContext& ctx)
+        : mat(mat),
+          params(&params),
+          base_table(&base_table),
+          coat_table(&coat_table),
+          layered_transmission(layered_transmission),
+          ray(ray),
+          hit(hit),
+          frame(hit, mat->GetSurfaceNormal(hit), params.geometry_tangent.get()),
+          view(-glm::normalize(ray.direction())),
+          v(frame.Local(view)),
+          opacity(mat->Opacity(hit.uv)),
+          is_coat_mixture(is_coat_mixture)
+    {
+        if (ctx.lambda)
+            this->hit.lambda = *ctx.lambda;
+        const float ext_ior = ctx.exterior_ior > 0.0f ? ctx.exterior_ior : hit.exterior_ior;
+        if (ext_ior > 0.0f)
+            this->hit.exterior_ior = ext_ior;
+        if (!is_coat_mixture && v.z > 0.0f) {
+            point.emplace(params, base_table, coat_table, v, hit.uv, hit.front_face, this->hit.lambda,
+                          CoatTransform(params, hit, frame), hit.interior_ior, this->hit.exterior_ior,
+                          ext_base_cached, ext_coat_cached);
+            if (point->dispersive && ctx.lambda) {
+                ctx.lambda->TerminateSecondary();
+                this->hit.lambda = *ctx.lambda;
+            }
+        }
+    }
+
+    SampledSpectrum Evaluate(const Vector3f& direction, float& pdf) const
+    {
+        if (is_coat_mixture)
+            return mat->Evaluate(ray, hit, direction, pdf);
+        pdf = 0.0f;
+        if (!point)
+            return SampledSpectrum(0.0f);
+        const Vector3f l = frame.Local(direction);
+        if (l.z == 0.0f || !mat->IsScatteringDirectionValid(hit, view, direction))
+            return SampledSpectrum(0.0f);
+        if ((l.z > 0.0f) != GeometricReflection(hit, view, direction))
+            return SampledSpectrum(0.0f);
+        const SampledSpectrum value = point->Evaluate(l, pdf);
+        pdf *= opacity;
+        return value * opacity;
+    }
+
+    SampledSpectrum EvaluateAtWavelengths(const Vector3f& direction,
+                                          const SampledWavelengths& photon_lambda,
+                                          float& pdf) const
+    {
+        if (!is_coat_mixture && point && point->IsSimpleOpaqueDielectric()) {
+            pdf = 0.0f;
+            const Vector3f l = frame.Local(direction);
+            if (l.z <= 0.0f || !mat->IsScatteringDirectionValid(hit, view, direction))
+                return SampledSpectrum(0.0f);
+            if (!GeometricReflection(hit, view, direction))
+                return SampledSpectrum(0.0f);
+            return point->EvaluateOpaqueDielectricAtWavelengths(l, hit.uv, hit.front_face, photon_lambda) * opacity;
+        }
+        Hit_Payload eval_hit = hit;
+        eval_hit.lambda = photon_lambda;
+        return mat->Evaluate(ray, eval_hit, direction, pdf);
+    }
+
+    BSDFSample Sample(Sampler& sampler) const
+    {
+        if (is_coat_mixture)
+            return mat->Sample(ray, hit, sampler);
+        BSDFSample result;
+        if (opacity < 1.0f && sampler.random_float() >= opacity) {
+            result.direction = -view;
+            result.pdf = 1.0f - opacity;
+            result.value = SampledSpectrum(result.pdf);
+            result.delta = true;
+            result.event = BSDFEvent::Null;
+            return result;
+        }
+        if (!point)
+            return result;
+
+        const ShadingPoint& pt = *point;
+        result.wavelength_dependent = pt.dispersive;
+
+        float choice = sampler.random_float();
+        int lobe = DiffuseLobe;
+        while (lobe < LobeCount - 1 && choice >= pt.probability[lobe])
+            choice -= pt.probability[lobe++];
+        if (pt.probability[lobe] <= 0.0f)
+            return BSDFSample{};
+
+        if (lobe == TransmissionLobe && pt.layered_glass) {
+            result = layered_transmission->Sample(*params, *mat, *coat_table, ray, hit, sampler);
+            if (result.event != BSDFEvent::Nonlocal)
+                return BSDFSample{};
+            result.value *= opacity * pt.glass_weight * (1.0f - pt.fuzz_e);
+            result.pdf *= opacity * pt.probability[TransmissionLobe];
+            return result;
+        }
+        if (lobe == SubsurfaceLobe && pt.controls.subsurface_volume) {
+            result = Subsurface::Sample(hit, pt.subsurface_color, pt.controls.subsurface_mfp,
+                                        pt.controls.subsurface_anisotropy, sampler);
+            if (result.event != BSDFEvent::Nonlocal)
+                return BSDFSample{};
+            result.value *= opacity * pt.subsurface_weight * pt.BaseAttenuation(v);
+            result.pdf *= opacity * pt.probability[SubsurfaceLobe];
+            return result;
+        }
+
+        const Vector2f u = sampler.get_2d_sample();
+        Vector3f l;
+        if (lobe == DiffuseLobe)
+            l = SurfaceLobes::CosineSample(u);
+        else if (lobe == BaseSpecularLobe)
+            l = pt.Base().Sample(v, u);
+        else if (lobe == CoatLobe)
+            l = glm::transpose(pt.to_coat) * pt.Coat().Sample(pt.coat_view, u);
+        else if (lobe == FuzzLobe)
+            l = glm::transpose(pt.to_fuzz) * pt.fuzz->Sample(u);
+        else if (lobe == SubsurfaceLobe) {
+            l = SurfaceLobes::CosineSample(u);
+            if (params->geometry_thin_walled &&
+                sampler.random_float() < 0.5f * (1.0f + pt.controls.subsurface_anisotropy))
+                l.z = -l.z;
+        } else {
+            if (params->geometry_thin_walled) {
+                const auto sampled = pt.sheet->Sample(v, u, sampler.random_float());
+                if (sampled.pdf <= 0.0f)
+                    return BSDFSample{};
+                l = sampled.direction;
+                result.delta = sampled.delta;
+            } else {
+                const auto sampled = pt.glass->Sample(v, u, sampler.random_float());
+                if (sampled.pdf <= 0.0f)
+                    return BSDFSample{};
+                l = sampled.direction;
+                result.delta = sampled.delta;
+            }
+        }
+        if (lobe < TransmissionLobe && l.z <= 0.0f)
+            return BSDFSample{};
+        result.direction = frame.World(l);
+        if (l.z == 0.0f || !mat->IsScatteringDirectionValid(hit, view, result.direction))
+            return BSDFSample{};
+        if ((l.z > 0.0f) != GeometricReflection(hit, view, result.direction))
+            return BSDFSample{};
+        result.delta = result.delta || (lobe == BaseSpecularLobe && pt.Base().IsDelta()) ||
+                       (lobe == CoatLobe && pt.Coat().IsDelta());
+        result.value = result.delta ? pt.DeltaValue(l, result.pdf) : pt.Evaluate(l, result.pdf);
+        result.value *= opacity;
+        result.pdf *= opacity;
+        return result;
+    }
+};
+
+const VertexBSDF::Ops kOpenPBRVertexOps{
+    [](void* p) { static_cast<OpenPBRVertexState*>(p)->~OpenPBRVertexState(); },
+    [](void* dst, void* src) { new (dst) OpenPBRVertexState(std::move(*static_cast<OpenPBRVertexState*>(src))); },
+    [](const void* p, const Vector3f& d, float& pdf) {
+        return static_cast<const OpenPBRVertexState*>(p)->Evaluate(d, pdf);
+    },
+    [](const void* p, const Vector3f& d, const SampledWavelengths& wl, float& pdf) {
+        return static_cast<const OpenPBRVertexState*>(p)->EvaluateAtWavelengths(d, wl, pdf);
+    },
+    [](const void* p, Sampler& s) { return static_cast<const OpenPBRVertexState*>(p)->Sample(s); },
+};
 
 } // namespace
 
 OpenPBR::OpenPBR(const OpenPBRParameters& input)
-    : variant_cache_id(next_variant_cache_id.fetch_add(1, std::memory_order_relaxed)),
-      parameters(Validate(input)),
+    : parameters(Validate(input)),
       base((HasCoatMixture(parameters) || parameters.HasVaryingBaseOptics())
                ? 0.0f
                : BaseRoughness(parameters.specular_roughness.value, parameters.coat_roughness.value,
@@ -667,6 +911,56 @@ OpenPBR::OpenPBR(const OpenPBRParameters& input)
         layered_transmission = std::make_shared<LayeredDielectric>(parameters, interior_medium);
 }
 
+const SurfaceLobes::GGXReflection* OpenPBR::CachedExteriorBase(float exterior_ior) const
+{
+    if (exterior_ior <= 0.0f || exterior_ior == parameters.exterior_ior || !base.Constant())
+        return nullptr;
+    const float r = BaseRoughness(parameters.specular_roughness.value, parameters.coat_roughness.value,
+                                  parameters.coat_weight.value);
+    if (r == 0.0f)
+        return nullptr;
+    if (const auto* ptr = cached_ext_base.load(std::memory_order_acquire))
+        return cached_ext_base_ior == exterior_ior ? ptr : nullptr;
+    std::lock_guard<std::mutex> lock(ext_lobe_mutex);
+    if (const auto* ptr = cached_ext_base.load(std::memory_order_relaxed))
+        return cached_ext_base_ior == exterior_ior ? ptr : nullptr;
+    owned_ext_base = std::make_unique<SurfaceLobes::GGXReflection>(
+        r, parameters.specular_roughness_anisotropy.value, BaseIOR(parameters, Vector2f(0.0f), exterior_ior), true);
+    cached_ext_base_ior = exterior_ior;
+    const auto* ptr = owned_ext_base.get();
+    cached_ext_base.store(ptr, std::memory_order_release);
+    return ptr;
+}
+
+const SurfaceLobes::GGXReflection* OpenPBR::CachedExteriorCoat(float exterior_ior) const
+{
+    if (exterior_ior <= 0.0f || exterior_ior == parameters.exterior_ior || parameters.coat_weight.value <= 0.0f ||
+        !coat.Constant() || parameters.coat_roughness.value == 0.0f)
+        return nullptr;
+    if (const auto* ptr = cached_ext_coat.load(std::memory_order_acquire))
+        return cached_ext_coat_ior == exterior_ior ? ptr : nullptr;
+    std::lock_guard<std::mutex> lock(ext_lobe_mutex);
+    if (const auto* ptr = cached_ext_coat.load(std::memory_order_relaxed))
+        return cached_ext_coat_ior == exterior_ior ? ptr : nullptr;
+    owned_ext_coat = std::make_unique<SurfaceLobes::GGXReflection>(
+        parameters.coat_roughness.value, parameters.coat_roughness_anisotropy.value,
+        parameters.coat_ior.value / exterior_ior, true);
+    cached_ext_coat_ior = exterior_ior;
+    const auto* ptr = owned_ext_coat.get();
+    cached_ext_coat.store(ptr, std::memory_order_release);
+    return ptr;
+}
+
+VertexBSDF OpenPBR::GetBSDF(const Ray& ray, const Hit_Payload& hit, TransportContext& ctx) const
+{
+    const float ext_ior = ctx.exterior_ior > 0.0f ? ctx.exterior_ior : hit.exterior_ior;
+    VertexBSDF bsdf;
+    bsdf.Emplace<OpenPBRVertexState>(&kOpenPBRVertexOps, this, parameters, base, coat,
+                                     CachedExteriorBase(ext_ior), CachedExteriorCoat(ext_ior),
+                                     layered_transmission.get(), bool(coat_components[0]), ray, hit, ctx);
+    return bsdf;
+}
+
 SampledSpectrum OpenPBR::Evaluate(const Ray& ray, const Hit_Payload& hit, const Vector3f& direction, float& pdf) const
 {
     if (coat_components[0]) {
@@ -686,7 +980,8 @@ SampledSpectrum OpenPBR::Evaluate(const Ray& ray, const Hit_Payload& hit, const 
     if ((l.z > 0.0f) != GeometricReflection(hit, view, direction))
         return SampledSpectrum(0.0f);
     const SampledSpectrum value = ShadingPoint(parameters, base, coat, v, hit.uv, hit.front_face, hit.lambda,
-                                               CoatTransform(parameters, hit, frame), hit.interior_ior)
+                                               CoatTransform(parameters, hit, frame), hit.interior_ior, hit.exterior_ior,
+                                               CachedExteriorBase(hit.exterior_ior), CachedExteriorCoat(hit.exterior_ior))
                                       .Evaluate(l, pdf);
     const float opacity = Opacity(hit.uv);
     pdf *= opacity;
@@ -704,7 +999,8 @@ SampledSpectrum OpenPBR::EvaluateDelta(const Ray& ray, const Hit_Payload& hit, c
     if ((l.z > 0.0f) != GeometricReflection(hit, view, direction))
         return SampledSpectrum(0.0f);
     const auto value = ShadingPoint(parameters, base, coat, v, hit.uv, hit.front_face, hit.lambda,
-                                    CoatTransform(parameters, hit, frame), hit.interior_ior)
+                                    CoatTransform(parameters, hit, frame), hit.interior_ior, hit.exterior_ior,
+                                    CachedExteriorBase(hit.exterior_ior), CachedExteriorCoat(hit.exterior_ior))
                            .DeltaValue(l, pdf);
     const float opacity = Opacity(hit.uv);
     pdf *= opacity;
@@ -753,7 +1049,8 @@ BSDFSample OpenPBR::Sample(const Ray& ray, const Hit_Payload& hit, Sampler& samp
         return result;
 
     const ShadingPoint point(parameters, base, coat, v, hit.uv, hit.front_face, hit.lambda,
-                             CoatTransform(parameters, hit, frame), hit.interior_ior);
+                             CoatTransform(parameters, hit, frame), hit.interior_ior, hit.exterior_ior,
+                             CachedExteriorBase(hit.exterior_ior), CachedExteriorCoat(hit.exterior_ior));
     result.wavelength_dependent = point.dispersive;
 
     float choice = sampler.random_float();
@@ -877,9 +1174,10 @@ float OpenPBRParameters::CoatIOR(const Vector2f& uv) const
     return std::max(1e-4f, coat_ior.Evaluate(uv));
 }
 
-float OpenPBRParameters::InteriorIOR(const Vector2f& uv, float wavelength_nm) const
+float OpenPBRParameters::InteriorIOR(const Vector2f& uv, float wavelength_nm, float exterior_ior_override) const
 {
-    const double nd = exterior_ior * SurfaceLobes::ModulatedIOR(SpecularIOR(uv) / exterior_ior, SpecularWeight(uv));
+    const double ext = exterior_ior_override > 0.0f ? exterior_ior_override : exterior_ior;
+    const double nd = ext * SurfaceLobes::ModulatedIOR(SpecularIOR(uv) / ext, SpecularWeight(uv));
     const double scale = glm::clamp(transmission_dispersion_scale.Evaluate(uv), 0.0f, 1.0f);
     const double abbe = std::max(0.0f, transmission_dispersion_abbe_number.Evaluate(uv));
     if (scale > 0.0 && abbe == 0.0)
@@ -897,38 +1195,6 @@ std::shared_ptr<Medium> OpenPBR::InteriorMedium(const Vector2f& uv) const
     if (!parameters.HasVaryingInterior())
         return interior_medium;
     return CreateInteriorMedium(uv);
-}
-
-std::shared_ptr<Material> OpenPBR::InMedium(float exterior_ior) const
-{
-    if (exterior_ior == parameters.exterior_ior)
-        return nullptr;
-    struct CachedVariant {
-        uint64_t owner = 0;
-        float exterior_ior = 0.0f;
-        std::shared_ptr<Material> material;
-    };
-    static thread_local std::array<CachedVariant, 8> cache;
-    static thread_local size_t next_slot = 0;
-    for (const auto& entry : cache)
-        if (entry.owner == variant_cache_id && entry.exterior_ior == exterior_ior)
-            return entry.material;
-
-    std::lock_guard<std::mutex> lock(medium_variants_mutex);
-    auto remember = [&](std::shared_ptr<Material> material) {
-        cache[next_slot++ % cache.size()] = {variant_cache_id, exterior_ior, material};
-        return material;
-    };
-    auto found = medium_variants.find(exterior_ior);
-    if (found != medium_variants.end())
-        return remember(found->second);
-    auto p = parameters;
-    p.exterior_ior = exterior_ior;
-    auto material = std::make_shared<OpenPBR>(p);
-    if (medium_variants.size() >= 16)
-        medium_variants.erase(medium_variants.begin());
-    medium_variants.emplace(exterior_ior, material);
-    return remember(material);
 }
 
 float OpenPBR::Opacity(const Vector2f& uv) const
@@ -1018,14 +1284,15 @@ SampledSpectrum OpenPBR::Emit(const Ray& ray, const Hit_Payload& hit, float u, f
     }
     if (p.coat_weight.value == 0.0f)
         return Emit(uv, hit.lambda) * (1.0f - fuzz_e);
+    const float ext_ior = hit.exterior_ior > 0.0f ? hit.exterior_ior : p.exterior_ior;
     ResolvedLobe local_coat_lobe;
-    ResolveCoatInto(local_coat_lobe, p, uv, coat);
+    ResolveCoatInto(local_coat_lobe, p, uv, coat, ext_ior);
     const auto& local_coat = local_coat_lobe.Get();
     const auto coat_albedo = coat_view.z > 0.0f ? local_coat.Albedo(coat_view) : SurfaceLobes::GGXAlbedo{1, 0, 0};
     const float coat_comp =
         1.0f + local_coat.AverageFresnel() * (1.0f - coat_albedo.reflector) / std::max(coat_albedo.reflector, 1e-6f);
     const float coat_e = glm::clamp(coat_albedo.dielectric * coat_comp, 0.0f, 1.0f);
-    const float coat_eta = p.CoatIOR(uv) / p.exterior_ior;
+    const float coat_eta = p.CoatIOR(uv) / ext_ior;
     const float cos_t = std::sqrt(std::max(1e-8f, 1.0f - (1.0f - coat_view.z * coat_view.z) / (coat_eta * coat_eta)));
     const SampledSpectrum tint = Pow(p.coat_color.EvaluateAlbedo(uv, hit.lambda), 0.5f / cos_t);
     return Emit(uv, hit.lambda) * ((1.0f - fuzz_e) * (1.0f - p.coat_weight.value * coat_e)) *

@@ -11,9 +11,15 @@ namespace RendererScene {
     RenderSetup HeterogeneousBunny();
     RenderSetup SpaichingenHill();
     RenderSetup McLaren();
+    RenderSetup McLarenRain();
 
     // Spectral dispersion & caustic showcase scenes
     RenderSetup SpectralPrism();
     RenderSetup DispersiveMonkey();
     RenderSetup WaterCornellBox();
+    RenderSetup SoapBubbles();
+    RenderSetup CardioidRing();
+    RenderSetup DiamondFire();
+    RenderSetup PhysicalRainbow();
+    RenderSetup TyndallGodrays();
 }

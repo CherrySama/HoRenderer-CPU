@@ -38,7 +38,8 @@ struct BeamQueryContext {
     Vector3f ray_origin{0.0f};
     Vector3f ray_dir{0.0f};
     float t_max = 0.0f;
-    Vector3f sum_rgb{0.0f};
+    const SpecularSpectralPrefix* spectral_prefix = nullptr;
+    Vector3d sum_xyz{0.0};
 };
 
 void PhotonBeamBounds(const RTCBoundsFunctionArguments* args)
@@ -71,7 +72,7 @@ void PhotonBeamAccumulate(const RTCOccludedFunctionNArguments* args)
     auto* ctx = reinterpret_cast<BeamQueryContext*>(args->context);
     const BeamSegmentData& seg = ctx->segments[args->primID];
     const PhotonBeam& beam = ctx->beams[seg.beam_idx];
-    if (beam.medium_id != ctx->medium_id || seg.s1 <= seg.s0)
+    if (seg.s1 <= seg.s0)
         return;
 
     const float r2 = ctx->r2;
@@ -135,11 +136,87 @@ void PhotonBeamAccumulate(const RTCOccludedFunctionNArguments* args)
         phase = INV_4PI * (1.0f - g * g) / (denom * std::sqrt(denom));
     }
 
-    const float tr = beam.sigma_t_eff > 0.0f ? std::exp(-beam.sigma_t_eff * (s_mid + t_mid)) : 1.0f;
-    ctx->sum_rgb += beam.scatter_power_rgb * (kernel_integral * phase * tr);
+    const float weight = kernel_integral * phase;
+    const float dist = s_mid + t_mid;
+    const int lanes = static_cast<int>(beam.active_lanes);
+    if (ctx->spectral_prefix) {
+        const SampledSpectrum p_w = ctx->spectral_prefix->Evaluate(beam.lambda);
+        Vector3f xyz(0.0f);
+        for (int i = 0; i < lanes; ++i) {
+            const float st = beam.sigma_t[i];
+            const float tr = st > 0.0f ? std::exp(-st * dist) : 1.0f;
+            xyz += beam.lane_xyz[i] * (tr * p_w[i]);
+        }
+        ctx->sum_xyz += Vector3d(xyz * weight);
+    } else {
+        Vector3f xyz(0.0f);
+        for (int i = 0; i < lanes; ++i) {
+            const float st = beam.sigma_t[i];
+            const float tr = st > 0.0f ? std::exp(-st * dist) : 1.0f;
+            xyz += beam.lane_xyz[i] * tr;
+        }
+        ctx->sum_xyz += Vector3d(xyz * weight);
+    }
 }
 
 } // namespace
+
+bool SpecularSpectralPrefix::AddHomogeneousSegment(const Medium* m, float dist, float segment_pdf)
+{
+    if (segment_pdf > 0.0f)
+        scalar /= segment_pdf;
+    if (!m || !(dist > 0.0f))
+        return true;
+    if (!m->IsHomogeneous()) {
+        valid = false;
+        return false;
+    }
+    if (count > 0 && factors[count - 1].kind == FactorKind::HomogeneousAttenuation &&
+        factors[count - 1].medium == m) {
+        factors[count - 1].distance += dist;
+        return true;
+    }
+    if (count >= kMaxFactors) {
+        valid = false;
+        return false;
+    }
+    factors[count++] = {FactorKind::HomogeneousAttenuation, m, dist, {}};
+    return true;
+}
+
+bool SpecularSpectralPrefix::AddTint(const Vector3f& rgb_tint)
+{
+    if (rgb_tint.x == 1.0f && rgb_tint.y == 1.0f && rgb_tint.z == 1.0f)
+        return true;
+    if (rgb_tint.x == rgb_tint.y && rgb_tint.y == rgb_tint.z) {
+        scalar *= rgb_tint.x;
+        return true;
+    }
+    if (count >= kMaxFactors) {
+        valid = false;
+        return false;
+    }
+    factors[count++] = {FactorKind::AlbedoTint, nullptr, 0.0f, RGBAlbedoSpectrum(rgb_tint)};
+    return true;
+}
+
+SampledSpectrum SpecularSpectralPrefix::Evaluate(const SampledWavelengths& wl) const
+{
+    SampledSpectrum w(scalar);
+    for (int i = 0; i < count; ++i) {
+        const Factor& f = factors[i];
+        if (f.kind == FactorKind::HomogeneousAttenuation) {
+            SampledSpectrum ss, st;
+            if (f.medium->TryGetHomogeneousCoeffs(wl, ss, st)) {
+                for (int c = 0; c < NSpectrumSamples; ++c)
+                    w[c] *= (st[c] == 0.0f) ? 1.0f : std::exp(-st[c] * f.distance);
+            }
+        } else {
+            w *= f.tint.Sample(wl);
+        }
+    }
+    return w;
+}
 
 PhotonMapper::~PhotonMapper()
 {
@@ -153,20 +230,22 @@ PhotonMapper::~PhotonMapper()
 void PhotonMapper::Clear()
 {
     ReleaseBeamScene();
-    surface_photons.clear();
+    sorted_photon_geom.clear();
+    sorted_photon_data.clear();
     cell_offsets.clear();
-    sorted_photon_indices.clear();
     beams.clear();
-    beam_segments.clear();
     hash_mask = 0;
 }
 
 void PhotonMapper::ReleaseBeamScene()
 {
-    if (beam_scene) {
-        rtcReleaseScene(beam_scene);
-        beam_scene = nullptr;
+    for (auto& entry : medium_beam_scenes) {
+        if (entry.scene) {
+            rtcReleaseScene(entry.scene);
+            entry.scene = nullptr;
+        }
     }
+    medium_beam_scenes.clear();
 }
 
 void PhotonMapper::BuildIteration(const Scene& world,
@@ -215,7 +294,6 @@ void PhotonMapper::BuildIteration(const Scene& world,
         Sampler sampler(FilterType::UNIFORM, SamplingSequence::Sobol);
         sampler.SetPixel(sample_index, 0x5f3759df);
         MediumTracker medium_tracker;
-        std::shared_ptr<Material> material_variant;
 
         #pragma omp for schedule(guided)
         for (int p_idx = 0; p_idx < total_photons; ++p_idx) {
@@ -256,39 +334,59 @@ void PhotonMapper::BuildIteration(const Scene& world,
                 Hit_Payload surface_hit;
                 const bool hit_surface = world.isHit(ray, Vector2f(Epsilon, Infinity), surface_hit);
                 surface_hit.scene_transport = true;
+                TransportContext transport_ctx;
                 if (hit_surface)
-                    medium_tracker.PrepareSurfaceHit(world, surface_hit, lambda, material_variant);
+                    transport_ctx = medium_tracker.ResolveContext(world, surface_hit, lambda);
                 surface_hit.lambda = lambda;
                 const float t_surface = hit_surface ? surface_hit.t : Infinity;
 
                 const int current_medium_id = medium_tracker.CurrentMediumId();
-                const auto& current_medium = medium_tracker.CurrentMedium();
+                const Medium* current_medium = medium_tracker.CurrentMedium();
+
+                SampledSpectrum cached_sigma_s{0.0f}, cached_sigma_t{0.0f};
+                const bool has_homog_coeffs =
+                    current_medium && medium_tracker.GetHomogeneousCoeffs(lambda, cached_sigma_s, cached_sigma_t);
 
                 // Record subsampled Long Photon Beam for caustic volume rays (L -> S+ -> V)
                 // inside scene-registered scattering media (Jarosz et al. 2011).
                 if (emit_beam_for_photon && had_specular && !had_non_specular &&
-                    current_medium && current_medium_id >= 0 && current_medium->IsHomogeneous()) {
+                    has_homog_coeffs && current_medium_id >= 0) {
                     const float seg_len = std::min(t_surface, max_beam_dist);
                     if (seg_len > Epsilon) {
-                        const SampledSpectrum sigma_s = current_medium->GetSigmaS(ray.origin(), lambda);
-                        if (!sigma_s.IsZero()) {
-                            const SampledSpectrum sigma_t = current_medium->GetSigmaT(ray.origin(), lambda);
-                            const SampledSpectrum scaled_power = flux * sigma_s * inv_beam_keep_prob;
+                        if (!cached_sigma_s.IsZero()) {
+                            const SampledSpectrum scaled_power = flux * cached_sigma_s * inv_beam_keep_prob;
                             PhotonBeam beam;
                             beam.p0 = ray.origin();
                             beam.length = seg_len;
                             beam.dir = glm::normalize(ray.direction());
                             beam.medium_id = current_medium_id;
-                            beam.scatter_power_rgb = Spectra::XYZToLinearSRGB(scaled_power.ToXYZ(lambda));
-                            beam.sigma_t_eff = std::max(0.0f, sigma_t.ActiveAverage(lambda));
+                            beam.lambda = lambda;
+                            beam.sigma_t = ClampZero(cached_sigma_t);
+                            constexpr float kXYZScale = 1.0f / (float(NSpectrumSamples) * CIE_Y_integral);
+                            const SampledSpectrum pdf = lambda.PDF();
+                            const int lanes = lambda.SecondaryTerminated() ? 1 : NSpectrumSamples;
+                            beam.active_lanes = static_cast<uint8_t>(lanes);
+                            for (int i = 0; i < lanes; ++i) {
+                                const float p = pdf[i];
+                                if (p > 0.0f) {
+                                    const float w = scaled_power[i] * kXYZScale / p;
+                                    const float wl = lambda[i];
+                                    beam.lane_xyz[i] = Vector3f(Spectra::EvalCIEX(wl) * w,
+                                                                Spectra::EvalCIEY(wl) * w,
+                                                                Spectra::EvalCIEZ(wl) * w);
+                                }
+                            }
                             local_beams.push_back(beam);
                         }
                     }
                 }
 
                 MediumSample medium_sample;
-                if (current_medium)
-                    medium_sample = current_medium->Sample(ray, t_surface, lambda, sampler);
+                if (current_medium) {
+                    medium_sample = has_homog_coeffs
+                        ? current_medium->SampleCached(ray, t_surface, lambda, sampler, cached_sigma_s, cached_sigma_t)
+                        : current_medium->Sample(ray, t_surface, lambda, sampler);
+                }
 
                 if (medium_sample.scattered) {
                     flux *= medium_sample.weight;
@@ -297,7 +395,7 @@ void PhotonMapper::BuildIteration(const Scene& world,
                     had_non_specular = true;
                     Vector3f new_dir;
                     float phase_pdf = 0.0f;
-                    auto phase = current_medium->GetPhaseFunction();
+                    const PhaseFunction* phase = current_medium->GetPhaseFunction();
                     phase->Sample(-ray.direction(), sampler.get_2d_sample(), new_dir, phase_pdf);
                     if (!(phase_pdf > Epsilon))
                         break;
@@ -331,7 +429,9 @@ void PhotonMapper::BuildIteration(const Scene& world,
                         }
                     }
 
-                    const BSDFSample bsdf_sample = surface_hit.mat->Sample(ray, surface_hit, sampler);
+                    const VertexBSDF bsdf = surface_hit.mat->GetBSDF(ray, surface_hit, transport_ctx);
+                    surface_hit.lambda = lambda;
+                    const BSDFSample bsdf_sample = bsdf.Sample(sampler);
                     if (bsdf_sample.wavelength_dependent)
                         lambda.TerminateSecondary();
 
@@ -360,7 +460,8 @@ void PhotonMapper::BuildIteration(const Scene& world,
                         flux *= bsdf_sample.value / bsdf_sample.pdf;
                         if (bsdf_sample.medium_transition) {
                             // Cancel BSDF radiance scaling (1/eta^2) so photon transport conserves radiant power!
-                            const double eta = medium_tracker.CrossBoundary(world, ray, surface_hit, lambda);
+                            const double eta =
+                                medium_tracker.CrossBoundary(world, ray, surface_hit, lambda);
                             flux *= static_cast<float>(eta * eta);
                         }
                         ray = Ray::SpawnRay(bsdf_sample.position, bsdf_sample.direction, bsdf_sample.geometric_normal);
@@ -385,7 +486,8 @@ void PhotonMapper::BuildIteration(const Scene& world,
                             if (!surface_hit.mat->IsThinWalled()) {
                                 // Photon power (Watts) is conserved across refractive boundaries:
                                 // cancel the BSDF's adjoint 1/eta^2 radiance factor.
-                                const double eta = medium_tracker.CrossBoundary(world, ray, surface_hit, lambda);
+                                const double eta =
+                                    medium_tracker.CrossBoundary(world, ray, surface_hit, lambda);
                                 flux *= static_cast<float>(eta * eta);
                             }
                         } else {
@@ -420,14 +522,12 @@ void PhotonMapper::BuildIteration(const Scene& world,
         total_surface += thread_photons[t].size();
         total_beam += thread_beams[t].size();
     }
-    surface_photons.reserve(total_surface);
     beams.reserve(total_beam);
     for (int t = 0; t < threads; ++t) {
-        surface_photons.insert(surface_photons.end(), thread_photons[t].begin(), thread_photons[t].end());
         beams.insert(beams.end(), thread_beams[t].begin(), thread_beams[t].end());
     }
 
-    if (!surface_photons.empty())
+    if (total_surface > 0)
         BuildSurfaceGrid();
     if (!beams.empty())
         BuildBeamBVH();
@@ -435,83 +535,135 @@ void PhotonMapper::BuildIteration(const Scene& world,
 
 void PhotonMapper::BuildSurfaceGrid()
 {
+    size_t total_surface = 0;
+    for (const auto& local : thread_photons)
+        total_surface += local.size();
+    if (total_surface == 0)
+        return;
+
     uint32_t table_size = 1024;
-    while (table_size < static_cast<uint32_t>(surface_photons.size() * 2) && table_size < (1u << 22))
+    while (table_size < static_cast<uint32_t>(total_surface * 2) && table_size < (1u << 22))
         table_size <<= 1;
     hash_mask = table_size - 1;
-    inv_cell_size = 1.0f / active_surface_radius;
+    // Cell edge = 2 * active_surface_radius: primary gather (R) touches <= 2x2x2 = 8 cells,
+    // indirect gather (2R) touches <= 3x3x3 = 27 cells.
+    inv_cell_size = 0.5f / active_surface_radius;
 
     cell_offsets.assign(table_size + 1, 0);
-    for (const auto& ph : surface_photons) {
-        const int cx = static_cast<int>(std::floor(ph.position.x * inv_cell_size));
-        const int cy = static_cast<int>(std::floor(ph.position.y * inv_cell_size));
-        const int cz = static_cast<int>(std::floor(ph.position.z * inv_cell_size));
-        ++cell_offsets[HashGridCell(cx, cy, cz, hash_mask) + 1];
+    for (const auto& local : thread_photons) {
+        for (const auto& ph : local) {
+            const int cx = static_cast<int>(std::floor(ph.position.x * inv_cell_size));
+            const int cy = static_cast<int>(std::floor(ph.position.y * inv_cell_size));
+            const int cz = static_cast<int>(std::floor(ph.position.z * inv_cell_size));
+            ++cell_offsets[HashGridCell(cx, cy, cz, hash_mask) + 1];
+        }
     }
     for (size_t i = 1; i < cell_offsets.size(); ++i)
         cell_offsets[i] += cell_offsets[i - 1];
 
-    sorted_photon_indices.resize(surface_photons.size());
-    std::vector<int> cursor(cell_offsets.begin(), cell_offsets.end() - 1);
-    for (int idx = 0; idx < static_cast<int>(surface_photons.size()); ++idx) {
-        const auto& ph = surface_photons[idx];
-        const int cx = static_cast<int>(std::floor(ph.position.x * inv_cell_size));
-        const int cy = static_cast<int>(std::floor(ph.position.y * inv_cell_size));
-        const int cz = static_cast<int>(std::floor(ph.position.z * inv_cell_size));
-        const uint32_t h = HashGridCell(cx, cy, cz, hash_mask);
-        sorted_photon_indices[cursor[h]++] = idx;
+    sorted_photon_geom.resize(total_surface);
+    sorted_photon_data.resize(total_surface);
+    build_cursor.assign(cell_offsets.begin(), cell_offsets.end() - 1);
+    for (const auto& local : thread_photons) {
+        for (const auto& ph : local) {
+            const int cx = static_cast<int>(std::floor(ph.position.x * inv_cell_size));
+            const int cy = static_cast<int>(std::floor(ph.position.y * inv_cell_size));
+            const int cz = static_cast<int>(std::floor(ph.position.z * inv_cell_size));
+            const uint32_t h = HashGridCell(cx, cy, cz, hash_mask);
+            const int dst = build_cursor[h]++;
+            sorted_photon_geom[dst] = {ph.position, ph.normal};
+            sorted_photon_data[dst] = {ph.wi, ph.lambda, ph.flux};
+        }
     }
 }
 
 void PhotonMapper::BuildBeamBVH()
 {
     ReleaseBeamScene();
-    beam_segments.clear();
-    beam_segments.reserve(beams.size() * 6);
-    const float target_seg_len = std::max(1e-3f, 14.0f * active_beam_radius);
-    for (uint32_t i = 0; i < static_cast<uint32_t>(beams.size()); ++i) {
-        const float len = beams[i].length;
-        if (!(len > 0.0f))
-            continue;
-        const int n_segs = std::clamp(static_cast<int>(std::ceil(len / target_seg_len)), 1, 6);
-        const float step = len / static_cast<float>(n_segs);
-        for (int s = 0; s < n_segs; ++s) {
-            const float s0 = static_cast<float>(s) * step;
-            const float s1 = (s + 1 == n_segs) ? len : static_cast<float>(s + 1) * step;
-            beam_segments.push_back({i, s0, s1});
+    if (beams.empty())
+        return;
+
+    // Group beam indices by medium_id so queries only traverse beams in the active medium.
+    int max_medium_id = -1;
+    double total_beam_len = 0.0;
+    for (const auto& b : beams) {
+        if (b.medium_id >= 0 && b.length > 0.0f) {
+            max_medium_id = std::max(max_medium_id, b.medium_id);
+            total_beam_len += static_cast<double>(b.length);
         }
     }
-    if (beam_segments.empty())
+    if (max_medium_id < 0 || total_beam_len <= 0.0)
         return;
+
+    // Choose adaptive segment length within a global budget so long oblique beams get tight AABBs.
+    constexpr size_t kMaxTotalSegments = 200000;
+    constexpr int kMaxSegsPerBeam = 64;
+    const float base_target = std::max(1e-3f, 8.0f * active_beam_radius);
+    const float budget_target = static_cast<float>(total_beam_len / static_cast<double>(kMaxTotalSegments));
+    const float target_seg_len = std::max(base_target, budget_target);
+
+    std::vector<int> medium_to_slot(static_cast<size_t>(max_medium_id + 1), -1);
+    for (const auto& b : beams) {
+        if (b.medium_id >= 0 && b.length > 0.0f && medium_to_slot[b.medium_id] < 0) {
+            medium_to_slot[b.medium_id] = static_cast<int>(medium_beam_scenes.size());
+            medium_beam_scenes.push_back(MediumBeamScene{b.medium_id, {}, {}, nullptr});
+        }
+    }
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(beams.size()); ++i) {
+        const PhotonBeam& b = beams[i];
+        if (b.medium_id < 0 || !(b.length > 0.0f))
+            continue;
+        auto& segs = medium_beam_scenes[medium_to_slot[b.medium_id]].segments;
+        const int n_segs = std::clamp(static_cast<int>(std::ceil(b.length / target_seg_len)), 1, kMaxSegsPerBeam);
+        const float step = b.length / static_cast<float>(n_segs);
+        for (int s = 0; s < n_segs; ++s) {
+            const float s0 = static_cast<float>(s) * step;
+            const float s1 = (s + 1 == n_segs) ? b.length : static_cast<float>(s + 1) * step;
+            segs.push_back({i, s0, s1});
+        }
+    }
 
     if (!embree_device)
         embree_device = AcquireEmbreeDevice();
-    beam_scene = rtcNewScene(embree_device);
-    if (!beam_scene)
-        throw std::runtime_error("PhotonMapper: failed to create Embree beam scene");
 
-    beam_bvh_data = {beams.data(), beam_segments.data(), active_beam_radius};
-    RTCGeometry geom = rtcNewGeometry(embree_device, RTC_GEOMETRY_TYPE_USER);
-    rtcSetGeometryUserPrimitiveCount(geom, static_cast<unsigned int>(beam_segments.size()));
-    rtcSetGeometryUserData(geom, &beam_bvh_data);
-    rtcSetGeometryBoundsFunction(geom, PhotonBeamBounds, nullptr);
-    rtcSetGeometryOccludedFunction(geom, PhotonBeamAccumulate);
-    rtcCommitGeometry(geom);
-    rtcAttachGeometry(beam_scene, geom);
-    rtcReleaseGeometry(geom);
-    rtcCommitScene(beam_scene);
+    // medium_beam_scenes will not reallocate below, so &entry.bvh_data pointers stay valid.
+    for (auto& entry : medium_beam_scenes) {
+        if (entry.segments.empty())
+            continue;
+        entry.scene = rtcNewScene(embree_device);
+        if (!entry.scene)
+            throw std::runtime_error("PhotonMapper: failed to create Embree beam scene");
+        entry.bvh_data = {beams.data(), entry.segments.data(), active_beam_radius};
+        RTCGeometry geom = rtcNewGeometry(embree_device, RTC_GEOMETRY_TYPE_USER);
+        rtcSetGeometryUserPrimitiveCount(geom, static_cast<unsigned int>(entry.segments.size()));
+        rtcSetGeometryUserData(geom, &entry.bvh_data);
+        rtcSetGeometryBoundsFunction(geom, PhotonBeamBounds, nullptr);
+        rtcSetGeometryOccludedFunction(geom, PhotonBeamAccumulate);
+        rtcCommitGeometry(geom);
+        rtcAttachGeometry(entry.scene, geom);
+        rtcReleaseGeometry(geom);
+        rtcCommitScene(entry.scene);
+    }
 }
 
 Vector3f PhotonMapper::EstimateSurfaceCausticRGB(const Ray& r_in,
                                                  const Hit_Payload& rec,
-                                                 float radius_scale) const
+                                                 float radius_scale,
+                                                 const VertexBSDF* vertex_bsdf,
+                                                 const SpecularSpectralPrefix* prefix) const
 {
-    if (surface_photons.empty() || !rec.mat)
+    if (sorted_photon_geom.empty() || !rec.mat)
+        return Vector3f(0.0f);
+    if (prefix && prefix->scalar == 0.0f)
         return Vector3f(0.0f);
 
     const float R = active_surface_radius * radius_scale;
     const float r2 = R * R;
+    const float inv_r2 = 1.0f / r2;
     const float inv_norm = 2.0f / (PI * r2);
+    const float max_plane_dist = 0.25f * R;
+    const bool spectral_prefix = prefix && !prefix->IsScalarOnly();
 
     const int min_x = static_cast<int>(std::floor((rec.p.x - R) * inv_cell_size));
     const int max_x = static_cast<int>(std::floor((rec.p.x + R) * inv_cell_size));
@@ -523,14 +675,22 @@ Vector3f PhotonMapper::EstimateSurfaceCausticRGB(const Ray& r_in,
     Vector3d sum_xyz(0.0);
     Hit_Payload eval_hit = rec;
 
-    // Deduplicate hash collisions across the <= 27 visited cells using a tiny stack array.
+    // Deduplicate hash collisions across visited non-empty cells (<= 8 for R, <= 27 for 2R).
     uint32_t visited_hashes[128];
     int visited_count = 0;
+
+    const SurfacePhotonGeom* __restrict geom_ptr = sorted_photon_geom.data();
+    const SurfacePhotonData* __restrict data_ptr = sorted_photon_data.data();
 
     for (int cz = min_z; cz <= max_z; ++cz) {
         for (int cy = min_y; cy <= max_y; ++cy) {
             for (int cx = min_x; cx <= max_x; ++cx) {
                 const uint32_t h = HashGridCell(cx, cy, cz, hash_mask);
+                const int begin = cell_offsets[h];
+                const int end = cell_offsets[h + 1];
+                if (begin == end)
+                    continue;
+
                 bool seen = false;
                 for (int k = 0; k < visited_count; ++k) {
                     if (visited_hashes[k] == h) {
@@ -543,57 +703,82 @@ Vector3f PhotonMapper::EstimateSurfaceCausticRGB(const Ray& r_in,
                 if (visited_count < 128)
                     visited_hashes[visited_count++] = h;
 
-                const int begin = cell_offsets[h];
-                const int end = cell_offsets[h + 1];
                 for (int it = begin; it < end; ++it) {
-                    const SurfacePhoton& ph = surface_photons[sorted_photon_indices[it]];
-                    const Vector3f diff = ph.position - rec.p;
+                    const SurfacePhotonGeom& g = geom_ptr[it];
+                    const Vector3f diff = g.position - rec.p;
                     const float d2 = glm::dot(diff, diff);
                     if (d2 >= r2)
                         continue;
-                    if (glm::dot(ph.normal, rec.geometric_normal) < 0.25f)
+                    if (glm::dot(g.normal, rec.geometric_normal) < 0.25f)
                         continue;
-                    if (std::abs(glm::dot(diff, rec.geometric_normal)) > 0.25f * R)
+                    if (std::abs(glm::dot(diff, rec.geometric_normal)) > max_plane_dist)
                         continue;
 
-                    eval_hit.lambda = ph.lambda;
+                    const SurfacePhotonData& d = data_ptr[it];
                     float dummy_pdf = 0.0f;
-                    const SampledSpectrum f = rec.mat->Evaluate(r_in, eval_hit, ph.wi, dummy_pdf);
+                    SampledSpectrum f;
+                    if (vertex_bsdf && vertex_bsdf->Valid()) {
+                        f = vertex_bsdf->EvaluateAtWavelengths(d.wi, d.lambda, dummy_pdf);
+                    } else {
+                        eval_hit.lambda = d.lambda;
+                        f = rec.mat->Evaluate(r_in, eval_hit, d.wi, dummy_pdf);
+                    }
                     if (f.IsZero())
                         continue;
 
-                    const float k = inv_norm * (1.0f - d2 / r2);
-                    sum_xyz += Vector3d((k * f * ph.flux).ToXYZ(ph.lambda));
+                    const float k = inv_norm * (1.0f - d2 * inv_r2);
+                    const SampledSpectrum contrib = spectral_prefix
+                        ? (k * prefix->Evaluate(d.lambda) * f * d.flux)
+                        : (k * f * d.flux);
+                    sum_xyz += Vector3d(contrib.ToXYZ(d.lambda));
                 }
             }
         }
     }
 
+    if (prefix && !spectral_prefix)
+        sum_xyz *= static_cast<double>(prefix->scalar);
     return Spectra::XYZToLinearSRGB(Vector3f(sum_xyz));
 }
 
 Vector3f PhotonMapper::EstimateBeamRadianceRGB(const Ray& cam_ray,
                                                float t_max,
                                                int medium_id,
-                                               const Medium* medium) const
+                                               const Medium* medium,
+                                               const SpecularSpectralPrefix* prefix) const
 {
-    if (!beam_scene || beams.empty() || !medium || medium_id < 0 || !(t_max > Epsilon))
+    if (medium_beam_scenes.empty() || beams.empty() || !medium || medium_id < 0 || !(t_max > Epsilon))
+        return Vector3f(0.0f);
+
+    const MediumBeamScene* target = nullptr;
+    for (const auto& entry : medium_beam_scenes) {
+        if (entry.medium_id == medium_id) {
+            target = &entry;
+            break;
+        }
+    }
+    if (!target || !target->scene)
+        return Vector3f(0.0f);
+
+    if (prefix && prefix->scalar == 0.0f)
         return Vector3f(0.0f);
 
     BeamQueryContext ctx;
     rtcInitRayQueryContext(&ctx.base);
     ctx.beams = beams.data();
-    ctx.segments = reinterpret_cast<const BeamSegmentData*>(beam_segments.data());
+    ctx.segments = reinterpret_cast<const BeamSegmentData*>(target->segments.data());
     ctx.radius = active_beam_radius;
     ctx.r2 = active_beam_radius * active_beam_radius;
     ctx.inv_pi_r2_2 = 2.0f / (PI * ctx.r2);
     ctx.medium_id = medium_id;
-    const PhaseFunction* phase_fn = medium->GetPhaseFunction().get();
+    const PhaseFunction* phase_fn = medium->GetPhaseFunction();
     ctx.is_isotropic = !phase_fn || phase_fn->IsIsotropic();
     ctx.hg_g = phase_fn ? phase_fn->AnisotropyG() : 0.0f;
     ctx.ray_origin = cam_ray.origin();
     ctx.ray_dir = glm::normalize(cam_ray.direction());
     ctx.t_max = t_max;
+    const bool spectral_prefix = prefix && !prefix->IsScalarOnly();
+    ctx.spectral_prefix = spectral_prefix ? prefix : nullptr;
 
     RTCOccludedArguments args;
     rtcInitOccludedArguments(&args);
@@ -610,6 +795,8 @@ Vector3f PhotonMapper::EstimateBeamRadianceRGB(const Ray& cam_ray,
     eray.tfar = t_max;
     eray.mask = 0xFFFFFFFF;
 
-    rtcOccluded1(beam_scene, &eray, &args);
-    return ctx.sum_rgb;
+    rtcOccluded1(target->scene, &eray, &args);
+    if (prefix && !spectral_prefix)
+        ctx.sum_xyz *= static_cast<double>(prefix->scalar);
+    return Spectra::XYZToLinearSRGB(Vector3f(ctx.sum_xyz));
 }

@@ -35,6 +35,8 @@ struct SpectralColorState {
     std::array<float, kRGBTableRes> z_nodes{};
     // Layout: [maxc][z][y][x][3]
     std::vector<float> coeffs;
+    // Interleaved [X, Y, Z, D65] per 1nm sample for single-cache-line ToXYZ lookup.
+    alignas(16) std::array<std::array<float, 4>, kCIESamples> cie_xyz_d65{};
     float d65_max = 1.0f;
 };
 
@@ -137,6 +139,7 @@ SpectralColorState BuildSpectralColorState()
         white_xyz[1] += w * double(CIE_D65[i]) * double(CIE_Y[i]);
         white_xyz[2] += w * double(CIE_D65[i]) * double(CIE_Z[i]);
         d65_max = std::max(d65_max, CIE_D65[i]);
+        state.cie_xyz_d65[i] = {CIE_X[i], CIE_Y[i], CIE_Z[i], CIE_D65[i]};
     }
     for (double& c : white_xyz)
         c /= y_int;
@@ -331,10 +334,18 @@ SpectralColorState BuildSpectralColorState()
     return state;
 }
 
+const SpectralColorState* g_spectral_state = nullptr;
+
 const SpectralColorState& GetState()
 {
     static const SpectralColorState state = BuildSpectralColorState();
+    g_spectral_state = &state;
     return state;
+}
+
+inline const SpectralColorState& FastState()
+{
+    return g_spectral_state ? *g_spectral_state : GetState();
 }
 
 } // namespace
@@ -358,17 +369,17 @@ SampledSpectrum SampleD65(const SampledWavelengths& lambda)
 
 Vector3f XYZToLinearSRGB(const Vector3f& xyz)
 {
-    return GetState().srgb_from_xyz * xyz;
+    return FastState().srgb_from_xyz * xyz;
 }
 
 Vector3f LinearSRGBToXYZ(const Vector3f& rgb)
 {
-    return GetState().xyz_from_srgb * rgb;
+    return FastState().xyz_from_srgb * rgb;
 }
 
 float LinearSRGBLuminance(const Vector3f& rgb)
 {
-    const auto& m = GetState().xyz_from_srgb;
+    const auto& m = FastState().xyz_from_srgb;
     return m[0][1] * rgb.x + m[1][1] * rgb.y + m[2][1] * rgb.z;
 }
 
@@ -383,7 +394,7 @@ RGBSigmoidPolynomial LinearSRGBToPolynomial(const Vector3f& raw_rgb)
         return RGBSigmoidPolynomial(0.0f, 0.0f, (rgb.x - 0.5f) / std::sqrt(rgb.x * (1.0f - rgb.x)));
     }
 
-    const auto& state = GetState();
+    const auto& state = FastState();
     const int maxc = (rgb.x > rgb.y) ? ((rgb.x > rgb.z) ? 0 : 2) : ((rgb.y > rgb.z) ? 1 : 2);
     const float z = rgb[maxc];
     const float x = rgb[(maxc + 1) % 3] * float(kRGBTableRes - 1) / z;
@@ -406,17 +417,25 @@ RGBSigmoidPolynomial LinearSRGBToPolynomial(const Vector3f& raw_rgb)
     const float denom = state.z_nodes[zi + 1] - state.z_nodes[zi];
     const float dz = denom > 0.0f ? std::clamp((z - state.z_nodes[zi]) / denom, 0.0f, 1.0f) : 0.0f;
 
+    constexpr size_t kStrideX = 3;
+    constexpr size_t kStrideY = kRGBTableRes * 3;
+    constexpr size_t kStrideZ = kRGBTableRes * kRGBTableRes * 3;
+    const size_t base = (((size_t(maxc) * kRGBTableRes + zi) * kRGBTableRes + yi) * kRGBTableRes + xi) * 3;
+    const float* p000 = state.coeffs.data() + base;
+    const float* p100 = p000 + kStrideX;
+    const float* p010 = p000 + kStrideY;
+    const float* p110 = p010 + kStrideX;
+    const float* p001 = p000 + kStrideZ;
+    const float* p101 = p001 + kStrideX;
+    const float* p011 = p001 + kStrideY;
+    const float* p111 = p011 + kStrideX;
+
     float c[3];
     for (int comp = 0; comp < 3; ++comp) {
-        auto co = [&](int ox, int oy, int oz) -> float {
-            const size_t idx =
-                (((size_t(maxc) * kRGBTableRes + (zi + oz)) * kRGBTableRes + (yi + oy)) * kRGBTableRes + (xi + ox)) * 3;
-            return state.coeffs[idx + comp];
-        };
-        const float c00 = glm::mix(co(0, 0, 0), co(1, 0, 0), dx);
-        const float c10 = glm::mix(co(0, 1, 0), co(1, 1, 0), dx);
-        const float c01 = glm::mix(co(0, 0, 1), co(1, 0, 1), dx);
-        const float c11 = glm::mix(co(0, 1, 1), co(1, 1, 1), dx);
+        const float c00 = glm::mix(p000[comp], p100[comp], dx);
+        const float c10 = glm::mix(p010[comp], p110[comp], dx);
+        const float c01 = glm::mix(p001[comp], p101[comp], dx);
+        const float c11 = glm::mix(p011[comp], p111[comp], dx);
         c[comp] = glm::mix(glm::mix(c00, c10, dy), glm::mix(c01, c11, dy), dz);
     }
     return RGBSigmoidPolynomial(c[0], c[1], c[2]);
@@ -426,14 +445,29 @@ RGBSigmoidPolynomial LinearSRGBToPolynomial(const Vector3f& raw_rgb)
 
 Vector3f SampledSpectrum::ToXYZ(const SampledWavelengths& lambda) const
 {
-    const SampledSpectrum X = SampleTable1nm(CIE_X, lambda);
-    const SampledSpectrum Y = SampleTable1nm(CIE_Y, lambda);
-    const SampledSpectrum Z = SampleTable1nm(CIE_Z, lambda);
+    const auto& cie = FastState().cie_xyz_d65;
     const SampledSpectrum pdf = lambda.PDF();
-    return Vector3f(SafeDiv(X * *this, pdf).Average(),
-                    SafeDiv(Y * *this, pdf).Average(),
-                    SafeDiv(Z * *this, pdf).Average()) *
-           (1.0f / CIE_Y_integral);
+    float sum_x = 0.0f, sum_y = 0.0f, sum_z = 0.0f;
+    for (int i = 0; i < NSpectrumSamples; ++i) {
+        const float p = pdf[i];
+        if (p == 0.0f)
+            continue;
+        const float wl = lambda[i];
+        if (wl < LambdaMin || wl > LambdaMax)
+            continue;
+        const float pos = wl - LambdaMin;
+        const int idx = std::min(static_cast<int>(pos), kCIESamples - 2);
+        const float t = pos - static_cast<float>(idx);
+        const float one_minus_t = 1.0f - t;
+        const float w = values[i] / p;
+        const auto& a = cie[idx];
+        const auto& b = cie[idx + 1];
+        sum_x += (a[0] * one_minus_t + b[0] * t) * w;
+        sum_y += (a[1] * one_minus_t + b[1] * t) * w;
+        sum_z += (a[2] * one_minus_t + b[2] * t) * w;
+    }
+    constexpr float kScale = 1.0f / (float(NSpectrumSamples) * CIE_Y_integral);
+    return Vector3f(sum_x * kScale, sum_y * kScale, sum_z * kScale);
 }
 
 Vector3f SampledSpectrum::ToLinearSRGB(const SampledWavelengths& lambda) const

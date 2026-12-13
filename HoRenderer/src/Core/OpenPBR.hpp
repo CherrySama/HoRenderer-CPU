@@ -5,6 +5,7 @@
 
 #include "Material.hpp"
 #include "SurfaceLobes.hpp"
+#include <atomic>
 #include <mutex>
 
 class LayeredDielectric;
@@ -123,7 +124,7 @@ struct OpenPBRParameters {
     float SpecularWeight(const Vector2f& uv) const;
     float SpecularIOR(const Vector2f& uv) const;
     float CoatIOR(const Vector2f& uv) const;
-    float InteriorIOR(const Vector2f& uv = Vector2f(0), float wavelength_nm = 587.6f) const;
+    float InteriorIOR(const Vector2f& uv = Vector2f(0), float wavelength_nm = 587.6f, float exterior_ior_override = 0.0f) const;
 
     bool HasVaryingBaseOptics() const
     {
@@ -146,6 +147,7 @@ struct OpenPBRParameters {
 class OpenPBR : public Material {
 public:
     explicit OpenPBR(const OpenPBRParameters& parameters);
+    VertexBSDF GetBSDF(const Ray& r_in, const Hit_Payload& rec, TransportContext& ctx) const override;
     BSDFSample Sample(const Ray&, const Hit_Payload&, Sampler&) const override;
     SampledSpectrum Evaluate(const Ray&, const Hit_Payload&, const Vector3f&, float&) const override;
     bool SupportsTransmission() const override;
@@ -153,9 +155,12 @@ public:
     bool IsPureSpecular(const Vector2f& uv = Vector2f(0)) const override;
     bool OwnsInteriorMedium() const override;
     std::shared_ptr<Medium> InteriorMedium(const Vector2f& uv = Vector2f(0)) const override;
+    const Medium* ConstInteriorMedium() const override
+    {
+        return parameters.HasVaryingInterior() ? nullptr : interior_medium.get();
+    }
     float InteriorIOR(const Vector2f& uv = Vector2f(0), float wavelength_nm = 587.6f) const override;
     float ExteriorIOR() const override { return parameters.exterior_ior; }
-    std::shared_ptr<Material> InMedium(float exterior_ior) const override;
     bool IsThinWalled() const override { return parameters.geometry_thin_walled; }
     float Opacity(const Vector2f& uv) const override;
     bool HasCutout() const override
@@ -171,13 +176,20 @@ public:
 
 private:
     SampledSpectrum EvaluateDelta(const Ray&, const Hit_Payload&, const Vector3f&, float&) const;
-    const uint64_t variant_cache_id;
+    const SurfaceLobes::GGXReflection* CachedExteriorBase(float exterior_ior) const;
+    const SurfaceLobes::GGXReflection* CachedExteriorCoat(float exterior_ior) const;
     std::array<std::shared_ptr<OpenPBR>, 2> coat_components;
     OpenPBRParameters parameters;
     SurfaceLobes::GGXRoughnessTable base;
     SurfaceLobes::GGXRoughnessTable coat;
+    // Lock-free single-slot preintegrated GGX cache for immersion in a constant exterior medium (e.g. water IOR 1.333).
+    mutable std::mutex ext_lobe_mutex;
+    mutable std::atomic<const SurfaceLobes::GGXReflection*> cached_ext_base{nullptr};
+    mutable float cached_ext_base_ior = 0.0f;
+    mutable std::unique_ptr<SurfaceLobes::GGXReflection> owned_ext_base;
+    mutable std::atomic<const SurfaceLobes::GGXReflection*> cached_ext_coat{nullptr};
+    mutable float cached_ext_coat_ior = 0.0f;
+    mutable std::unique_ptr<SurfaceLobes::GGXReflection> owned_ext_coat;
     std::shared_ptr<LayeredDielectric> layered_transmission;
     std::shared_ptr<Medium> interior_medium;
-    mutable std::mutex medium_variants_mutex;
-    mutable std::map<float, std::shared_ptr<Material>> medium_variants;
 };

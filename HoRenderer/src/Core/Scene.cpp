@@ -324,17 +324,38 @@ void Scene::BuildBVH()
         throw std::runtime_error("Failed to build the Embree scene");
 }
 
+void Scene::SetBackgroundColor(const Vector3f& rgb)
+{
+    background_color = glm::max(rgb, Vector3f(0.0f));
+    if (glm::compMax(background_color) > 0.0f) {
+        background_spec = RGBIlluminantSpectrum(background_color);
+        background_spec_ready = true;
+    } else {
+        background_spec = RGBIlluminantSpectrum{};
+        background_spec_ready = true;
+    }
+}
+
 void Scene::BuildLightTable()
 {
+    if (!background_spec_ready)
+        SetBackgroundColor(background_color);
     lightTable = AliasTable1D();
     environment_power = environment_light ? environment_light->GetPower() : 0.0f;
     light_power.resize(lights.size());
     caustic_light_power.resize(lights.size());
     light_shapes.resize(lights.size());
+    light_shape_to_index.clear();
+    light_shape_to_index.reserve(lights.size());
+    unique_light_shapes = true;
     for (size_t i = 0; i < lights.size(); i++) {
         light_power[i] = lights[i]->GetPower();
         caustic_light_power[i] = lights[i]->CastsCaustics() ? light_power[i] : 0.0f;
         light_shapes[i] = lights[i]->GetShape().get();
+        if (light_shapes[i]) {
+            if (!light_shape_to_index.emplace(light_shapes[i], i).second)
+                unique_light_shapes = false;
+        }
     }
     if (!lights.empty()) {
         lightTable = AliasTable1D(light_power);
@@ -483,6 +504,20 @@ SampledSpectrum Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &l
     pdf = 0.0f;
 
     if (has_finite_lights) {
+        if (unique_light_shapes) {
+            const auto it = light_shape_to_index.find(light_rec.hit_object);
+            if (it != light_shape_to_index.end()) {
+                const size_t i = it->second;
+                float light_pdf = 0.0f;
+                SampledSpectrum light_radiance = lights[i]->Evaluate(light_ray, light_rec, lambda, light_pdf);
+                if (light_pdf > 0.0f) {
+                    const float light_prob = light_power[i] / lightTable.Sum();
+                    pdf = light_pdf * light_prob * category_probabilities.finite;
+                    return light_radiance;
+                }
+            }
+            return radiance;
+        }
         for (size_t i = 0; i < lights.size(); i++) {
             if (light_shapes[i] != light_rec.hit_object) {
                 continue;
@@ -507,34 +542,38 @@ SampledSpectrum Scene::EvaluateLights(const Ray &light_ray, const Hit_Payload &l
     return radiance;
 }
 
-SampledSpectrum Scene::SampleEnvLight(const Ray &ray, const SampledWavelengths &lambda) const
+EnvLightEval Scene::EvaluateEnvLightFull(const Ray &ray, const SampledWavelengths &lambda, bool need_pdf, bool need_rgb) const
 {
-    if (environment_light) {
-        Hit_Payload dummy_hit;
-        float dummy_pdf;
-        return environment_light->Evaluate(ray, dummy_hit, lambda, dummy_pdf);
-    }
-    if (glm::compMax(background_color) <= 0.0f)
-        return SampledSpectrum(0.0f);
-    return RGBIlluminantSpectrum(background_color).Sample(lambda);
-}
-
-SampledSpectrum Scene::EvaluateEnvLight(const Ray &ray, const SampledWavelengths &lambda, float &pdf) const
-{
+    EnvLightEval out;
     if (environment_light) {
         const bool has_finite_lights = !lights.empty() && lightTable.Sum() > 0.0f;
         const bool has_environment_light = environment_power > 0.0f;
         const LightCategoryProbabilities category_probabilities =
             GetLightCategoryProbabilities(has_finite_lights, has_environment_light);
-        Hit_Payload dummy_hit;
-        SampledSpectrum color = environment_light->Evaluate(ray, dummy_hit, lambda, pdf);
-        pdf *= category_probabilities.environment;
-        return color;
+        out.radiance = environment_light->EvaluateFull(ray, lambda, need_pdf, need_rgb ? &out.rgb : nullptr, out.pdf);
+        if (need_pdf)
+            out.pdf *= category_probabilities.environment;
+        return out;
     }
-    pdf = 0.0f;
+    if (need_rgb)
+        out.rgb = background_color;
     if (glm::compMax(background_color) <= 0.0f)
-        return SampledSpectrum(0.0f);
-    return RGBIlluminantSpectrum(background_color).Sample(lambda);
+        return out;
+    out.radiance = background_spec_ready ? background_spec.Sample(lambda)
+                                         : RGBIlluminantSpectrum(background_color).Sample(lambda);
+    return out;
+}
+
+SampledSpectrum Scene::SampleEnvLight(const Ray &ray, const SampledWavelengths &lambda) const
+{
+    return EvaluateEnvLightFull(ray, lambda, false, false).radiance;
+}
+
+SampledSpectrum Scene::EvaluateEnvLight(const Ray &ray, const SampledWavelengths &lambda, float &pdf) const
+{
+    const EnvLightEval eval = EvaluateEnvLightFull(ray, lambda, true, false);
+    pdf = eval.pdf;
+    return eval.radiance;
 }
 
 Vector3f Scene::SampleEnvLightRGB(const Ray &ray) const

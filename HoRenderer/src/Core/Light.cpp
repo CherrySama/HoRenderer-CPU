@@ -432,6 +432,122 @@ float CollimatedBeamLight::GetPower() const
     return area * std::max(0.0f, Spectra::LinearSRGBLuminance(irradiance_rgb));
 }
 
+namespace {
+
+void BuildOrthonormalBasis(const Vector3f& n, Vector3f& t, Vector3f& b)
+{
+    const Vector3f helper = std::abs(n.y) < 0.99f ? Vector3f(0.0f, 1.0f, 0.0f) : Vector3f(1.0f, 0.0f, 0.0f);
+    t = glm::normalize(glm::cross(helper, n));
+    b = glm::cross(n, t);
+}
+
+} // namespace
+
+SpotLight::SpotLight(const Vector3f& pos,
+                     const Vector3f& target,
+                     const Vector3f& intensity,
+                     float outer_angle_deg,
+                     float inner_angle_deg)
+    : position(pos),
+      intensity_rgb(glm::max(intensity, Vector3f(0.0f))),
+      intensity_spec(glm::max(intensity, Vector3f(0.0f)))
+{
+    Spectra::Init();
+    const Vector3f d = target - pos;
+    if (!(glm::length(d) > 0.0f))
+        throw std::invalid_argument("SpotLight: target must differ from position");
+    axis = glm::normalize(d);
+    BuildOrthonormalBasis(axis, tangent, bitangent);
+    const float outer = glm::clamp(outer_angle_deg, 0.1f, 89.9f);
+    const float inner = glm::clamp(inner_angle_deg, 0.0f, outer);
+    cos_outer = std::cos(glm::radians(outer));
+    cos_inner = std::cos(glm::radians(inner));
+    photon_axis = axis;
+    photon_tangent = tangent;
+    photon_bitangent = bitangent;
+    photon_cos_max = cos_outer;
+}
+
+void SpotLight::SetPhotonCone(const Vector3f& photon_target, float half_angle_deg)
+{
+    const Vector3f d = photon_target - position;
+    if (!(glm::length(d) > 0.0f))
+        return;
+    photon_axis = glm::normalize(d);
+    BuildOrthonormalBasis(photon_axis, photon_tangent, photon_bitangent);
+    photon_cos_max = std::cos(glm::radians(glm::clamp(half_angle_deg, 0.05f, 89.9f)));
+}
+
+float SpotLight::Falloff(const Vector3f& w) const
+{
+    const float c = glm::dot(w, axis);
+    if (c <= cos_outer)
+        return 0.0f;
+    if (c >= cos_inner || cos_inner <= cos_outer)
+        return 1.0f;
+    const float t = (c - cos_outer) / (cos_inner - cos_outer);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+SampledSpectrum SpotLight::Sample(const Ray&,
+                                  const Hit_Payload& rec,
+                                  const SampledWavelengths& lambda,
+                                  Vector3f& light_direction,
+                                  float& light_distance,
+                                  float& pdf,
+                                  Sampler&) const
+{
+    const Vector3f to_light = position - rec.p;
+    const float dist2 = glm::dot(to_light, to_light);
+    if (!(dist2 > 1e-12f)) {
+        pdf = 0.0f;
+        return SampledSpectrum(0.0f);
+    }
+    const float dist = std::sqrt(dist2);
+    light_direction = to_light / dist;
+    light_distance = dist;
+    const float falloff = Falloff(-light_direction);
+    if (falloff <= 0.0f) {
+        pdf = 0.0f;
+        return SampledSpectrum(0.0f);
+    }
+    pdf = 1.0f;
+    return intensity_spec.Sample(lambda) * (falloff / dist2);
+}
+
+SampledSpectrum SpotLight::Evaluate(const Ray&, const Hit_Payload&, const SampledWavelengths&, float& pdf) const
+{
+    pdf = 0.0f;
+    return SampledSpectrum(0.0f);
+}
+
+LightLeSample SpotLight::SampleLe(const SampledWavelengths& lambda, Sampler& sampler) const
+{
+    LightLeSample out;
+    // Uniform direction inside the photon cone.
+    const Vector2f u = sampler.get_2d_sample();
+    const float cos_theta = glm::mix(1.0f, photon_cos_max, u.x);
+    const float sin_theta = std::sqrt(std::max(0.0f, 1.0f - cos_theta * cos_theta));
+    const float phi = 2.0f * PI * u.y;
+    const Vector3f w = glm::normalize(photon_tangent * (sin_theta * std::cos(phi)) +
+                                      photon_bitangent * (sin_theta * std::sin(phi)) +
+                                      photon_axis * cos_theta);
+    const float falloff = Falloff(w);
+    out.ray = Ray(position, w);
+    out.normal = w;
+    out.pdf_pos = 1.0f;
+    out.pdf_dir = 1.0f / (2.0f * PI * std::max(1e-8f, 1.0f - photon_cos_max));
+    out.delta_direction = true; // point emitter: no projected-area cosine
+    out.Le = falloff > 0.0f ? intensity_spec.Sample(lambda) * falloff : SampledSpectrum(0.0f);
+    return out;
+}
+
+float SpotLight::GetPower() const
+{
+    const float lum = std::max(0.0f, Spectra::LinearSRGBLuminance(intensity_rgb));
+    return lum * 2.0f * PI * ((1.0f - cos_inner) + 0.5f * (cos_inner - cos_outer));
+}
+
 InfiniteAreaLight::InfiniteAreaLight(std::shared_ptr<HDRTexture> hdr, float scale)
     : hdr_texture(std::move(hdr)), scale(scale)
 {
@@ -494,26 +610,41 @@ SampledSpectrum InfiniteAreaLight::Sample(const Ray&,
     return RGBIlluminantSpectrum(color).Sample(lambda);
 }
 
-SampledSpectrum InfiniteAreaLight::Evaluate(const Ray& r_in,
-                                            const Hit_Payload&,
-                                            const SampledWavelengths& lambda,
-                                            float& pdf) const
+SampledSpectrum InfiniteAreaLight::EvaluateFull(const Ray& r_in,
+                                                const SampledWavelengths& lambda,
+                                                bool need_pdf,
+                                                Vector3f* out_rgb,
+                                                float& pdf) const
 {
+    pdf = 0.0f;
     if (table.Sum() <= 0.0f) {
-        pdf = 0.0f;
+        if (out_rgb)
+            *out_rgb = Vector3f(0.0f);
         return SampledSpectrum(0.0f);
     }
 
     const Vector3f dir = glm::normalize(r_in.direction());
     const Vector2f uv = CartesianToSpherical(dir);
     const Vector3f color = hdr_texture->GetColor(uv.x, uv.y) * scale;
+    if (out_rgb)
+        *out_rgb = color;
 
-    const int width = hdr_texture->getWidth();
-    const int height = hdr_texture->getHeight();
-    const int x = std::clamp(static_cast<int>(uv.x * width), 0, width - 1);
-    const int y = std::clamp(static_cast<int>(uv.y * height), 0, height - 1);
-    pdf = EnvironmentDirectionalPdf(table, x, y, width, height);
+    if (need_pdf) {
+        const int width = hdr_texture->getWidth();
+        const int height = hdr_texture->getHeight();
+        const int x = std::clamp(static_cast<int>(uv.x * width), 0, width - 1);
+        const int y = std::clamp(static_cast<int>(uv.y * height), 0, height - 1);
+        pdf = EnvironmentDirectionalPdf(table, x, y, width, height);
+    }
     return RGBIlluminantSpectrum(color).Sample(lambda);
+}
+
+SampledSpectrum InfiniteAreaLight::Evaluate(const Ray& r_in,
+                                            const Hit_Payload&,
+                                            const SampledWavelengths& lambda,
+                                            float& pdf) const
+{
+    return EvaluateFull(r_in, lambda, true, nullptr, pdf);
 }
 
 LightLeSample InfiniteAreaLight::SampleLe(const SampledWavelengths&, Sampler&) const

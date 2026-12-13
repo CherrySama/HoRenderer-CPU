@@ -25,16 +25,32 @@ public:
     virtual SampledSpectrum GetSigmaA(const Vector3f& p, const SampledWavelengths& lambda) const = 0;
     virtual SampledSpectrum GetSigmaS(const Vector3f& p, const SampledWavelengths& lambda) const = 0;
     virtual SampledSpectrum GetSigmaT(const Vector3f& p, const SampledWavelengths& lambda) const = 0;
-    virtual std::shared_ptr<PhaseFunction> GetPhaseFunction() const = 0;
+    virtual const PhaseFunction* GetPhaseFunction() const = 0;
 
     // Noise-free RGB guide helpers for denoiser auxiliary buffers (not used in transport).
     virtual Vector3f GetAlbedoRGB(const Vector3f& p) const = 0;
     virtual Vector3f DeterministicTintRGB(float distance) const { return Vector3f(1.0f); }
 
     virtual bool IsHomogeneous() const = 0;
+    // Fast path for homogeneous media: evaluates sigma_s and sigma_t in a single pass.
+    virtual bool TryGetHomogeneousCoeffs(const SampledWavelengths& lambda,
+                                         SampledSpectrum& out_sigma_s,
+                                         SampledSpectrum& out_sigma_t) const
+    {
+        return false;
+    }
     // Samples either a scattering event before max_t or passage through the segment.
     // weight already includes transmittance and the sampling-probability correction.
     virtual MediumSample Sample(const Ray& ray, float max_t, const SampledWavelengths& lambda, Sampler& sampler) const = 0;
+    virtual MediumSample SampleCached(const Ray& ray,
+                                      float max_t,
+                                      const SampledWavelengths& lambda,
+                                      Sampler& sampler,
+                                      const SampledSpectrum& /*cached_sigma_s*/,
+                                      const SampledSpectrum& /*cached_sigma_t*/) const
+    {
+        return Sample(ray, max_t, lambda, sampler);
+    }
     // Unbiased segment transmittance estimator. Homogeneous media evaluate it exactly.
     virtual SampledSpectrum Transmittance(const Ray& ray, float max_t, const SampledWavelengths& lambda, Sampler& sampler) const = 0;
 };
@@ -56,16 +72,25 @@ public:
     SampledSpectrum GetSigmaA(const Vector3f& p, const SampledWavelengths& lambda) const override;
     SampledSpectrum GetSigmaS(const Vector3f& p, const SampledWavelengths& lambda) const override;
     SampledSpectrum GetSigmaT(const Vector3f& p, const SampledWavelengths& lambda) const override;
-    std::shared_ptr<PhaseFunction> GetPhaseFunction() const override;
+    const PhaseFunction* GetPhaseFunction() const override;
 
     Vector3f GetAlbedoRGB(const Vector3f& p) const override;
     Vector3f DeterministicTintRGB(float distance) const override;
 
     bool IsHomogeneous() const override { return true; }
+    bool TryGetHomogeneousCoeffs(const SampledWavelengths& lambda,
+                                 SampledSpectrum& out_sigma_s,
+                                 SampledSpectrum& out_sigma_t) const override;
     float RefractiveIndex(float wavelength_nm = 587.6f) const override;
     bool IsDispersive() const override { return dispersion_scale > 0.0f && ior_nd != 1.0f; }
 
     MediumSample Sample(const Ray& ray, float max_t, const SampledWavelengths& lambda, Sampler& sampler) const override;
+    MediumSample SampleCached(const Ray& ray,
+                              float max_t,
+                              const SampledWavelengths& lambda,
+                              Sampler& sampler,
+                              const SampledSpectrum& cached_sigma_s,
+                              const SampledSpectrum& cached_sigma_t) const override;
     SampledSpectrum Transmittance(const Ray& ray, float max_t, const SampledWavelengths& lambda, Sampler& sampler) const override;
 
 private:
@@ -92,7 +117,7 @@ public:
     SampledSpectrum GetSigmaA(const Vector3f& p, const SampledWavelengths& lambda) const override;
     SampledSpectrum GetSigmaS(const Vector3f& p, const SampledWavelengths& lambda) const override;
     SampledSpectrum GetSigmaT(const Vector3f& p, const SampledWavelengths& lambda) const override;
-    std::shared_ptr<PhaseFunction> GetPhaseFunction() const override;
+    const PhaseFunction* GetPhaseFunction() const override;
 
     Vector3f GetAlbedoRGB(const Vector3f& p) const override;
 

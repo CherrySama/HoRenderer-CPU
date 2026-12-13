@@ -30,6 +30,8 @@ public:
     // Active absolute IOR of the owning interior at lambda.Hero(). The integrator
     // supplies this on exits so a UV-varying entry IOR remains frozen for the segment.
     float interior_ior = 0.0f;
+    // Active absolute IOR of the surrounding exterior medium at lambda.Hero() (> 0 overrides Material::ExteriorIOR()).
+    float exterior_ior = 0.0f;
 
 public:
     void set_face_normal(const Ray &r, const Vector3f &outward_normal);

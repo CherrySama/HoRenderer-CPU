@@ -156,6 +156,55 @@ private:
     RGBIlluminantSpectrum irradiance_spec;
 };
 
+// Point spotlight with smooth cone falloff (pbrt-style smoothstep between outer and inner cone).
+// `intensity_rgb` is radiant intensity on the axis (W/sr per unit spectrum, D65-relative).
+// Delta position: exact NEE with inverse-square falloff and photon emission for caustics.
+class SpotLight : public Light {
+public:
+    SpotLight(const Vector3f& position,
+              const Vector3f& target,
+              const Vector3f& intensity_rgb,
+              float outer_angle_deg,
+              float inner_angle_deg);
+
+    SampledSpectrum Sample(const Ray& r_in,
+                           const Hit_Payload& rec,
+                           const SampledWavelengths& lambda,
+                           Vector3f& light_direction,
+                           float& light_distance,
+                           float& pdf,
+                           Sampler& sampler) const override;
+    SampledSpectrum Evaluate(const Ray& r_in,
+                             const Hit_Payload& rec,
+                             const SampledWavelengths& lambda,
+                             float& pdf) const override;
+    LightLeSample SampleLe(const SampledWavelengths& lambda, Sampler& sampler) const override;
+    float GetPower() const override;
+    std::shared_ptr<Hittable> GetShape() const override { return nullptr; }
+    bool IsDeltaLight() const override { return true; }
+
+    // Restricts photon emission to a narrower cone around `photon_target` (e.g. the caustic-casting object)
+    // so caustic photons are not wasted on directly lit diffuse surfaces. Direct NEE keeps the full cone.
+    void SetPhotonCone(const Vector3f& photon_target, float half_angle_deg);
+
+private:
+    float Falloff(const Vector3f& w_world) const;
+
+private:
+    Vector3f position;
+    Vector3f axis;
+    Vector3f tangent;
+    Vector3f bitangent;
+    float cos_outer = 0.0f;
+    float cos_inner = 1.0f;
+    Vector3f photon_axis;
+    Vector3f photon_tangent;
+    Vector3f photon_bitangent;
+    float photon_cos_max = 0.0f;
+    Vector3f intensity_rgb{0.0f};
+    RGBIlluminantSpectrum intensity_spec;
+};
+
 class InfiniteAreaLight : public Light {
 public:
     InfiniteAreaLight(std::shared_ptr<HDRTexture> hdr, float scale = 1.0f);
@@ -171,6 +220,11 @@ public:
                              const Hit_Payload& rec,
                              const SampledWavelengths& lambda,
                              float& pdf) const override;
+    SampledSpectrum EvaluateFull(const Ray& r_in,
+                                 const SampledWavelengths& lambda,
+                                 bool need_pdf,
+                                 Vector3f* out_rgb,
+                                 float& pdf) const;
     LightLeSample SampleLe(const SampledWavelengths& lambda, Sampler& sampler) const override;
     Vector3f EvaluateRGB(const Ray& r_in) const;
     float GetPower() const override;

@@ -2,8 +2,26 @@
     Created by Yinghao He on 2025-05-30
 */
 #include "Texture.hpp"
+#include <array>
 #define STB_IMAGE_IMPLEMENTATION
 #include "../Common/stb_image.h"
+
+namespace {
+
+const std::array<float, 256>& GetSRGBToLinearLUT()
+{
+    static const std::array<float, 256> lut = [] {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            const float c = static_cast<float>(i) / 255.0f;
+            t[i] = SRGBToLinear(Vector3f(c)).x;
+        }
+        return t;
+    }();
+    return lut;
+}
+
+} // namespace
 
 Vector3f SolidTexture::GetColor(float u, float v) const
 {
@@ -56,16 +74,17 @@ Vector3f ImageTexture::GetColor(float u, float v) const
     i = std::clamp(i, 0, width - 1);
     j = std::clamp(j, 0, height - 1);
 
-    int pixel_index = j * width * channels + i * channels;
-    
-    float r = image_data[pixel_index] / 255.0f;
-    // One/two-channel files carry gray / gray+alpha. Replicate gray into RGB;
-    // alpha is deliberately not interpreted as a color or a scalar control.
-    float g = channels < 3 ? r : image_data[pixel_index + 1] / 255.0f;
-    float b = channels < 3 ? r : image_data[pixel_index + 2] / 255.0f;
+    const int pixel_index = j * width * channels + i * channels;
+    const unsigned char r8 = image_data[pixel_index];
+    const unsigned char g8 = channels < 3 ? r8 : image_data[pixel_index + 1];
+    const unsigned char b8 = channels < 3 ? r8 : image_data[pixel_index + 2];
 
-    Vector3f srgb_color(r, g, b);
-    return encoding == Encoding::SRGB ? SRGBToLinear(srgb_color) : srgb_color;
+    if (encoding == Encoding::SRGB) {
+        const auto& lut = GetSRGBToLinearLUT();
+        return Vector3f(lut[r8], lut[g8], lut[b8]);
+    }
+    constexpr float kInv255 = 1.0f / 255.0f;
+    return Vector3f(r8 * kInv255, g8 * kInv255, b8 * kInv255);
 }
 
 HDRTexture::HDRTexture(const std::string &filepath) : Texture(TextureType::HDR), width(0), height(0), channels(0), load_success(false)

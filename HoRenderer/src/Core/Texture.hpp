@@ -4,6 +4,7 @@
 #pragma once
 
 #include "Util.hpp"
+#include <functional>
 
 enum class TextureType {
     SOLIDCOLOR,
@@ -44,6 +45,36 @@ public:
 private:
     std::shared_ptr<Texture> source;
     Vector3f scale;
+};
+
+// Repeats a source texture with per-axis UV scale and offset.
+class TiledTexture : public Texture {
+public:
+    TiledTexture(std::shared_ptr<Texture> source, const Vector2f& uv_scale, const Vector2f& uv_offset = Vector2f(0.0f))
+        : Texture(TextureType::DERIVED), source(std::move(source)), scale(uv_scale), offset(uv_offset) {
+        if (!this->source) throw std::invalid_argument("TiledTexture requires a source");
+    }
+    Vector3f GetColor(float u, float v) const override
+    {
+        return source->GetColor(u * scale.x + offset.x, v * scale.y + offset.y);
+    }
+private:
+    std::shared_ptr<Texture> source;
+    Vector2f scale;
+    Vector2f offset;
+};
+
+// Procedural UV-evaluated texture (e.g. fBm puddles, domain-warped thin-film oil thickness, asphalt normals).
+class ProceduralTexture : public Texture {
+public:
+    using EvalFn = std::function<Vector3f(float, float)>;
+    explicit ProceduralTexture(EvalFn fn)
+        : Texture(TextureType::DERIVED), eval(std::move(fn)) {
+        if (!eval) throw std::invalid_argument("ProceduralTexture requires a callable");
+    }
+    Vector3f GetColor(float u, float v) const override { return eval(u, v); }
+private:
+    EvalFn eval;
 };
 
 class ImageTexture : public Texture {

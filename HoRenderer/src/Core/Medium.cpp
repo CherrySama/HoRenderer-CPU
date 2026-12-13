@@ -59,9 +59,9 @@ SampledSpectrum HomogeneousMedium::GetSigmaT(const Vector3f& p, const SampledWav
     return GetSigmaS(p, lambda) + GetSigmaA(p, lambda);
 }
 
-std::shared_ptr<PhaseFunction> HomogeneousMedium::GetPhaseFunction() const
+const PhaseFunction* HomogeneousMedium::GetPhaseFunction() const
 {
-    return phase_function;
+    return phase_function.get();
 }
 
 Vector3f HomogeneousMedium::GetAlbedoRGB(const Vector3f&) const
@@ -82,23 +82,40 @@ float HomogeneousMedium::RefractiveIndex(float wavelength_nm) const
     return CauchyIOR(ior_nd, dispersion_scale, abbe_number, wavelength_nm);
 }
 
-MediumSample HomogeneousMedium::Sample(const Ray& ray,
-                                       float max_t,
-                                       const SampledWavelengths& lambda,
-                                       Sampler& sampler) const
+bool HomogeneousMedium::TryGetHomogeneousCoeffs(const SampledWavelengths& lambda,
+                                                SampledSpectrum& out_sigma_s,
+                                                SampledSpectrum& out_sigma_t) const
+{
+    if (use_fixed_sampled) {
+        out_sigma_s = fixed_sigma_s;
+        out_sigma_t = fixed_sigma_s + fixed_sigma_a;
+    } else {
+        out_sigma_s = ClampZero(sigma_s_spec.Sample(lambda));
+        out_sigma_t = out_sigma_s + ClampZero(sigma_a_spec.Sample(lambda));
+    }
+    return true;
+}
+
+MediumSample HomogeneousMedium::SampleCached(const Ray& ray,
+                                             float max_t,
+                                             const SampledWavelengths& lambda,
+                                             Sampler& sampler,
+                                             const SampledSpectrum& ss,
+                                             const SampledSpectrum& st) const
 {
     MediumSample sample;
-    const SampledSpectrum st = GetSigmaT(ray.origin(), lambda);
     const float max_sigma_t = st.ActiveMax(lambda);
     if (max_sigma_t <= 0.0f) {
         return sample;
     }
 
-    const SampledSpectrum ss = GetSigmaS(ray.origin(), lambda);
     if (ss.IsZero()) {
         sample.t = max_t;
         sample.position = ray.at(max_t);
-        sample.weight = Transmittance(ray, max_t, lambda, sampler);
+        SampledSpectrum tr;
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            tr[i] = st[i] == 0.0f ? 1.0f : std::exp(-st[i] * max_t);
+        sample.weight = tr;
         return sample;
     }
 
@@ -131,6 +148,16 @@ MediumSample HomogeneousMedium::Sample(const Ray& ray,
                         ? (transmittance * ss / sampling_probability)
                         : (transmittance / sampling_probability);
     return sample;
+}
+
+MediumSample HomogeneousMedium::Sample(const Ray& ray,
+                                       float max_t,
+                                       const SampledWavelengths& lambda,
+                                       Sampler& sampler) const
+{
+    SampledSpectrum ss, st;
+    TryGetHomogeneousCoeffs(lambda, ss, st);
+    return SampleCached(ray, max_t, lambda, sampler, ss, st);
 }
 
 SampledSpectrum HomogeneousMedium::Transmittance(const Ray& ray,
@@ -253,9 +280,9 @@ SampledSpectrum HeterogeneousMedium::GetSigmaT(const Vector3f& p, const SampledW
     return LookupDensity(p) * (ClampZero(sigma_s_spec.Sample(lambda)) + ClampZero(sigma_a_spec.Sample(lambda)));
 }
 
-std::shared_ptr<PhaseFunction> HeterogeneousMedium::GetPhaseFunction() const
+const PhaseFunction* HeterogeneousMedium::GetPhaseFunction() const
 {
-    return phase_function;
+    return phase_function.get();
 }
 
 Vector3f HeterogeneousMedium::GetAlbedoRGB(const Vector3f&) const

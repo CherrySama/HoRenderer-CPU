@@ -18,9 +18,15 @@ RenderSetup BuildNamedScene(std::string_view name)
     if (name == "cornell") return RendererScene::CornellBox();
     if (name == "bunny")   return RendererScene::HeterogeneousBunny();
     if (name == "hill")    return RendererScene::SpaichingenHill();
-    if (name == "mclaren") return RendererScene::McLaren();
+    if (name == "mclaren")      return RendererScene::McLaren();
+    if (name == "mclaren-rain") return RendererScene::McLarenRain();
+    if (name == "soap-bubbles") return RendererScene::SoapBubbles();
+    if (name == "cardioid")     return RendererScene::CardioidRing();
+    if (name == "diamond")      return RendererScene::DiamondFire();
+    if (name == "rainbow")      return RendererScene::PhysicalRainbow();
+    if (name == "godrays")      return RendererScene::TyndallGodrays();
     throw std::invalid_argument("Unknown scene '" + std::string(name) +
-                                "' (expected: prism, monkey, water, cornell, bunny, hill, mclaren)");
+                                "' (expected: prism, monkey, water, cornell, bunny, hill, mclaren, mclaren-rain, soap-bubbles, cardioid, diamond, rainbow, godrays)");
 }
 
 } // namespace

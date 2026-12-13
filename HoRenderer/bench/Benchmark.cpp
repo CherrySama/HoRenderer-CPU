@@ -9,8 +9,8 @@
     Sampling is counter-based (deterministic), so an optimization that keeps the
     sample stream unchanged should reproduce the baseline up to float rounding.
 
-    Usage: HoBench [--spp N] [--threads T] [--out DIR] [--baseline DIR] [scene...]
-    Scenes: cornell mclaren hill bunny (default: all)
+    Usage: HoBench [--spp N] [--threads T] [--repeat N] [--out DIR] [--baseline DIR] [scene...]
+    Scenes: cornell mclaren hill bunny prism monkey water (default: cornell mclaren hill bunny)
 */
 #include "Core/RendererScene.hpp"
 #include "Core/ProgressiveImage.hpp"
@@ -41,11 +41,17 @@ const std::map<std::string, SceneEntry>& Scenes()
     static const std::map<std::string, SceneEntry> scenes = {
         {"cornell", {RendererScene::CornellBox, 32}},
         {"mclaren", {RendererScene::McLaren, 32}},
+        {"mclaren-rain", {RendererScene::McLarenRain, 32}},
         {"hill", {RendererScene::SpaichingenHill, 32}},
         {"bunny", {RendererScene::HeterogeneousBunny, 8}},
         {"prism", {RendererScene::SpectralPrism, 32}},
         {"monkey", {RendererScene::DispersiveMonkey, 32}},
         {"water", {RendererScene::WaterCornellBox, 32}},
+        {"soap-bubbles", {RendererScene::SoapBubbles, 32}},
+        {"cardioid", {RendererScene::CardioidRing, 32}},
+        {"diamond", {RendererScene::DiamondFire, 32}},
+        {"rainbow", {RendererScene::PhysicalRainbow, 32}},
+        {"godrays", {RendererScene::TyndallGodrays, 32}},
     };
     return scenes;
 }
@@ -113,7 +119,7 @@ Comparison Compare(const Image& a, const Image& b)
 
 int main(int argc, char** argv)
 {
-    int spp_override = 0, threads = 0;
+    int spp_override = 0, threads = 0, repeat = 1;
     bool save_oidn = false, save_png = false;
     std::string out_dir = "build/bench", baseline_dir;
     std::vector<std::string> names;
@@ -125,6 +131,7 @@ int main(int argc, char** argv)
         };
         if (arg == "--spp") spp_override = std::stoi(next());
         else if (arg == "--threads") threads = std::stoi(next());
+        else if (arg == "--repeat") repeat = std::max(1, std::stoi(next()));
         else if (arg == "--out") out_dir = next();
         else if (arg == "--baseline") baseline_dir = next();
         else if (arg == "--oidn") save_oidn = true;
@@ -156,15 +163,24 @@ int main(int argc, char** argv)
         std::vector<double> sum(size_t(w) * h * 3, 0.0);
         std::unique_ptr<ProgressiveImage> denoiser =
             save_oidn ? std::make_unique<ProgressiveImage>(w, h, setup.integrator->GetNumThreads()) : nullptr;
-        const auto start = std::chrono::steady_clock::now();
-        for (int s = 0; s < spp; ++s) {
-            setup.integrator->RenderImage(*setup.camera, *setup.scene, *setup.sampler, s);
-            const float* rgb = setup.integrator->GetFloatPixels();
-            for (size_t k = 0; k < sum.size(); ++k) sum[k] += rgb[k];
-            if (denoiser)
-                denoiser->AddSample(rgb, setup.integrator->GetAlbedoPixels(), setup.integrator->GetNormalPixels());
+        std::vector<double> run_seconds;
+        run_seconds.reserve(repeat);
+        for (int r = 0; r < repeat; ++r) {
+            const bool record_image = (r == 0);
+            const auto start = std::chrono::steady_clock::now();
+            for (int s = 0; s < spp; ++s) {
+                setup.integrator->RenderImage(*setup.camera, *setup.scene, *setup.sampler, s);
+                if (record_image) {
+                    const float* rgb = setup.integrator->GetFloatPixels();
+                    for (size_t k = 0; k < sum.size(); ++k) sum[k] += rgb[k];
+                    if (denoiser)
+                        denoiser->AddSample(rgb, setup.integrator->GetAlbedoPixels(), setup.integrator->GetNormalPixels());
+                }
+            }
+            run_seconds.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         }
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::sort(run_seconds.begin(), run_seconds.end());
+        const double seconds = run_seconds[run_seconds.size() / 2];
 
         Image image{w, h, std::vector<float>(sum.size())};
         for (size_t i = 0; i < sum.size(); ++i) image.rgb[i] = float(sum[i] / spp);

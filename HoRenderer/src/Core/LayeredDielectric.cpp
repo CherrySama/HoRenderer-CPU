@@ -77,17 +77,18 @@ bool Boundary(const OpenPBRParameters& p,
     const float coat_ior = p.CoatIOR(hit.uv);
 
     auto resolve_base = [&](const SurfaceLobes::GGXRoughnessTable& table, float outside) {
-        if (!p.HasVaryingBaseOptics())
+        if (!p.HasVaryingBaseOptics() && outside == p.exterior_ior)
             return table.At(r);
-        const float d_line_ior = p.InteriorIOR(hit.uv);
+        const float d_line_ior = p.InteriorIOR(hit.uv, 587.6f, outside);
         return SurfaceLobes::GGXReflection(r, glm::clamp(p.specular_roughness_anisotropy.Evaluate(hit.uv), 0.0f, 1.0f),
                                            d_line_ior / outside, false);
     };
 
+    const float ext_ior = hit.exterior_ior > 0.0f ? hit.exterior_ior : p.exterior_ior;
     if (sampler.random_float() >= p.coat_weight.value) {
-        const auto distribution = resolve_base(bare, p.exterior_ior);
-        const double eta = from_air ? double(transport_ior) / p.exterior_ior : double(p.exterior_ior) / transport_ior;
-        const SurfaceLobes::ThinFilmInterfaceParams film_params{p.exterior_ior, film_ior, transport_ior, film_thickness};
+        const auto distribution = resolve_base(bare, ext_ior);
+        const double eta = from_air ? double(transport_ior) / ext_ior : double(ext_ior) / transport_ior;
+        const SurfaceLobes::ThinFilmInterfaceParams film_params{ext_ior, film_ior, transport_ior, film_thickness};
         const auto event = SampleBoundary(distribution, eta, !from_air, from_air ? -d : d, sampler,
                                           film_weight, film_thickness > 0.0f ? &film_params : nullptr, hit.lambda);
         if (!(event.pdf > 0.0f))
@@ -102,10 +103,10 @@ bool Boundary(const OpenPBRParameters& p,
         const auto base_distribution = resolve_base(covered, coat_ior);
         const float coat_r = glm::clamp(p.coat_roughness.Evaluate(hit.uv), 0.0f, 1.0f);
         const auto coat_distribution =
-            p.HasVaryingCoatOptics()
+            (p.HasVaryingCoatOptics() || ext_ior != p.exterior_ior)
                 ? SurfaceLobes::GGXReflection(coat_r,
                                               glm::clamp(p.coat_roughness_anisotropy.Evaluate(hit.uv), 0.0f, 1.0f),
-                                              coat_ior / p.exterior_ior, false)
+                                              coat_ior / ext_ior, false)
                 : coat.At(coat_r);
         const SampledSpectrum tint = p.coat_color.EvaluateAlbedo(hit.uv, hit.lambda);
         const SurfaceLobes::ThinFilmInterfaceParams film_params{coat_ior, film_ior, transport_ior, film_thickness};
@@ -117,7 +118,7 @@ bool Boundary(const OpenPBRParameters& p,
             d = local_frame.Local(direction);
             if ((d.z < 0.0f) != above)
                 return false;
-            const double ratio = interface == 0 ? double(coat_ior) / p.exterior_ior : double(transport_ior) / coat_ior;
+            const double ratio = interface == 0 ? double(coat_ior) / ext_ior : double(transport_ior) / coat_ior;
             const auto event = SampleBoundary(
                 interface == 0 ? coat_distribution : base_distribution,
                 above ? ratio : 1.0 / ratio,
@@ -259,7 +260,7 @@ BSDFSample LayeredDielectric::Sample(const OpenPBRParameters& p,
                     direction = ray.direction();
                     break;
                 }
-                const auto phase = medium->GetPhaseFunction();
+                const PhaseFunction* phase = medium->GetPhaseFunction();
                 float pdf;
                 phase->Sample(-ray.direction(), sampler.get_2d_sample(), direction, pdf);
                 if (!(pdf > 0.0f))

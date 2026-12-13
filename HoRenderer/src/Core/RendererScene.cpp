@@ -557,13 +557,17 @@ namespace RendererScene
         //                                   box2_transform,
         //                                   whiteMaterial);
         // scene->Add(box2);
+        // Toggle uniform room smoke inside the Cornell box (set false or comment out the smoke block below).
+        constexpr bool kEnableSmoke = true;
+        const int room_medium_id = kEnableSmoke ? 1 : -1;
+
         const auto& fm = FileManager::Instance();
         Transform dragon_transform = Transform::Translate(Vector3f(200.0f, 80.0f, 200.0f)) * Transform::Rotate(Vector3f(0.0f, 25.0f, 0.0f)) * Transform::Scale(300.0f);
         auto dragon_mesh = std::make_shared<Mesh>(fm.getModelPath("dragon.obj"),
                                                   dragon_transform,
                                                   clearFrostedGlassMaterial,
                                                   0,
-                                                  -1);
+                                                  room_medium_id);
         scene->Add(dragon_mesh);
 
         auto blueLiquidMedium = std::make_shared<HomogeneousMedium>(Vector3f(0.0f, 0.0f, 0.0f),
@@ -571,6 +575,25 @@ namespace RendererScene
                                                                     std::make_shared<IsotropicPhase>(),
                                                                     1.5f);
         scene->AddMedium(blueLiquidMedium);
+
+        // if (kEnableSmoke) {
+        //     auto smokeMedium = std::make_shared<HomogeneousMedium>(
+        //         Vector3f(0.0052f),                  // sigma_s: dense milky fog (tau ~ 3 across 555 box)
+        //         Vector3f(0.0003f),                  // sigma_a: high albedo (~0.95) for bright atmospheric mist
+        //         std::make_shared<IsotropicPhase>(), // smooth all-around volumetric glow
+        //         1.0f);
+        //     scene->AddMedium(smokeMedium); // medium_id = 1
+
+        //     // Span [-5, 560] on the 5 walled sides (avoiding z-fighting and wall gaps)
+        //     // while keeping the open front boundary flush with the Cornell box opening at z = 0.
+        //     scene->Add(std::make_shared<Box>(
+        //         Vector3f(277.5f, 277.5f, 280.0f),
+        //         Vector3f(565.0f, 565.0f, 560.0f),
+        //         Transform(),
+        //         nullptr, // boundary-only medium volume
+        //         1,       // interior: smokeMedium
+        //         -1));    // exterior: air (camera is outside at z = -800)
+        // }
 
         scene->BuildBVH();
         scene->BuildLightTable(); 

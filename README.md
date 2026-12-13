@@ -1,121 +1,127 @@
 # HoRenderer-CPU
 
-A physically based offline renderer with supports for path tracing, volume rendering, and a unified OpenPBR material system.
+A physically based **spectral CPU path tracer** written in C++23, featuring Hero Wavelength spectral transport, SPPM surface & volumetric caustics, heterogeneous media, a unified OpenPBR 1.1.1 material system, and live Intel Open Image Denoise (OIDN) preview.
 
-## Main Features
+![McLaren on Rain-Soaked Shanghai International Circuit (960 spp, OIDN)](examples/mclaren.png)
 
-🎯 **Core Rendering Features**
+## Key Features
 
-Path Tracing Integrator  
-Volume Rendering  
-Multiple Importance Sampling  
-BVH Accelerator  
-Multi-Threaded Rendering
+### Spectral Transport & Caustics
+- **Hero Wavelength Spectral Path Tracing**: 4-wavelength stratified spectral sampling with CIE XYZ integration and sRGB conversion
+- **SPPM Caustics**: Progressive photon mapping for sharp refractive/reflective surface caustics and volumetric photon beams
+- **Multiple Importance Sampling (MIS)** across BSDF, area/spot lights, and HDR environment maps
+- **Intel OIDN Denoising**: Asynchronous live denoising in the interactive viewer (toggleable without affecting accumulation) and offline denoising in `HoBench`
 
-🎨 **Material System**
+### Material System (OpenPBR 1.1.1)
+- Diffuse, conductor metal (measured $\eta/k$ via `MetalOptics`), dielectric transmission, clearcoat, fuzz, and emission
+- **Physical Wavelength Dispersion** (Cauchy dispersion driven by Abbe number)
+- **Airy Thin-Film Interference** (supports soap bubbles and wet-asphalt oil slicks)
+- Subsurface scattering, base/coat normal maps, and tangent-space shading
 
-OpenPBR 1.1.1 in linear RGB
-Diffuse, metal, dielectric transmission, coat, fuzz and emission
-Subsurface scattering, thin film and RGB dispersion
-Texture controls, base/coat normals and tangents
-Measured-metal eta/k conversion through `MetalOptics`
+### Geometry, Lighting, Volumes & Camera
+- **Geometry**: Embree-accelerated BVH for Spheres, Quads, Boxes, and multi-material OBJ meshes (`tinyobjloader`)
+- **Lighting**: Quad area lights, spherical lights, focused `SpotLight` (with caustic photon cones), and importance-sampled HDR `InfiniteAreaLight`
+- **Volumes**: Homogeneous media and OpenVDB heterogeneous density fields with Henyey–Greenstein phase functions and multiple scattering
+- **Textures**: Constant, image (sRGB/linear), HDR, and procedural textures (normal maps, thin-film thickness, roughness modulation)
+- **Sampling & Camera**: Sobol low-discrepancy sequences, Uniform/Gaussian/Tent pixel filters, perspective camera with thin-lens depth of field
 
-🔺 **Geometry Support**
+---
 
-Base Geometries: Sphere, Quad, Cube  
-Transformations  
-Normal Maps 
+## Built-in Scenes
 
-💡 **Lighting System**
+| Scene | Description |
+|---|---|
+| `mclaren-rain` | McLaren on the rain-soaked Shanghai International Circuit main straight with wet asphalt puddles, oil-slick thin-film interference, and shallow DoF |
+| `prism` | "Dark Side of the Moon" dispersive glass prism splitting white light into a spectral beam |
+| `monkey` | High-dispersion crystal Suzanne under a spotlight casting chromatic lens caustics |
+| `water` | 16:9 underwater Cornell box with rippled water surface caustics and volumetric scattering |
+| `soap-bubbles` | Sunlit outdoor soap bubbles with 3D Marangoni thin-film interference and meadow bokeh |
+| `cardioid` | Beveled 18K gold ring casting a symmetrical golden cardioid reflection caustic |
+| `diamond` | Procedurally generated watertight 57-facet Tolkowsky Round Brilliant Cut diamonds with Cauchy fire |
+| `rainbow` | 36,000 dispersive water droplets forming a physical 42° rainbow arch |
+| `godrays` | 270k-triangle Breakfast Room interior with volumetric Venetian-blind sunlight shafts |
+| `mclaren` | Studio McLaren showcase |
+| `cornell` | Classic Cornell box |
+| `bunny` | OpenVDB heterogeneous smoke bunny |
+| `hill` | Outdoor HDRI environment showcase |
 
-Area Light: Quad area light  
-Spherical Light: Spherical area light  
-Ambient Light: Supports HDR environment maps
+---
 
-🌫️ **Volume Rendering**
+## Requirements
 
-Homogeneous Media  
-Heterogeneous Media  
-Phase Functions  
-Multiple Scattering 
+- **Language**: C++23
+- **Build System**: [Xmake](https://xmake.io/)
+- **Core Dependencies**: Embree, OpenVDB, GLM, OpenMP, Intel Open Image Denoise (OIDN), `tinyobjloader`, `nlohmann_json`
+- **Interactive Viewer**: GLFW, OpenGL (GLAD)
 
-🎲 **Sampling System**
-
-Sobol Sequence  
-Importance Sampling  
-Filters: Uniform, Gaussian, and Tent filters
-
-🖼️ **Texture System**
-
-Solid Color Textures  
-Image Textures  
-HDR Textures
-
-📷 **Camera System**
-
-Perspective Camera  
-Depth of Field
-
-📝 **TODO List**
- 
-Spectrum Sampling ❎
-
-## Requirements📝
-
-**Language:** C++23  
-**Project Builder:** Xmake  
-**Mathematical Library:** GLM  
-**Window Manager:** GLFW  
-**Graphics API:** OpenGL (GLAD)  
-**Parallel Computing:** OpenMP  
-**JSON Parser:** nlohmann_json (optional)  
-**Ray Tracing Accelerator:** Embree (optional)
+---
 
 ## Quick Start
 
-Install Xmake first. On macOS also install `brew install libomp open-image-denoise`. On other platforms Xmake builds Open Image Denoise with the CPU device and RT filter weights (Git LFS required). The renderer periodically denoises a separate linear HDR display image; sampling continues against unfiltered radiance.
+Install Xmake first. On macOS, install OpenMP and OIDN via Homebrew:
 
+```bash
+brew install libomp open-image-denoise
 ```
+
+On Windows/Linux, Xmake fetches and builds OIDN automatically (Git LFS is required for the original bundled HDRIs).
+
+```bash
 # Clone the repository
-git clone https://github.com/yourusername/HoRenderer-CPU.git
+git clone https://github.com/CherrySama/HoRenderer-CPU.git
 cd HoRenderer-CPU/HoRenderer
 
-# Configure Project
+# Configure and build (Release)
 xmake f -m release
+xmake build -a
 
-# Compile
-xmake
-
-# Run the default scene (selected in HoRenderer/src/main.cpp)
-xmake run HoRenderer
+# Run an interactive scene (default: water)
+xmake run HoRenderer mclaren-rain
+xmake run HoRenderer diamond --width 1280
 ```
 
-### Benchmark and regression check
+### Interactive CLI Options & Controls
 
-`HoBench` renders the built-in scenes headlessly through the production integrator, reports timing and writes the mean radiance as PFM. Sampling is deterministic, so passing `--baseline` with a previous output directory verifies that an optimization leaves images unchanged.
+- **Options**: `HoRenderer [scene] [--width W] [--retina] [--no-save]`
+- **Controls**:
+  - `S` — Save current render as a 16-bit PNG to `HoRenderer/output/`
+  - `D` — Toggle live OIDN denoised display
+  - `ESC` — Save and quit
 
-```
+---
+
+## Headless Benchmark & Regression Check (`HoBench`)
+
+`HoBench` renders built-in scenes headlessly through the production integrator, reports timing/throughput, and writes mean radiance as PFM (plus optional PNG and OIDN output). Deterministic sampling enables exact before/after regression checks via `--baseline`.
+
+```bash
 cd HoRenderer
 xmake build HoBench
-./build/macosx/arm64/release/HoBench --out build/bench/before            # all scenes
-./build/macosx/arm64/release/HoBench --out build/bench/after --baseline build/bench/before cornell
+
+# Render a single scene to PNG with OIDN denoising
+./build/macosx/arm64/release/HoBench --spp 128 --oidn --png --out build/bench/preview mclaren-rain
+
+# Regression check against a previous baseline
+./build/macosx/arm64/release/HoBench --out build/bench/before cornell water
+./build/macosx/arm64/release/HoBench --out build/bench/after --baseline build/bench/before cornell water
 ```
 
-Options: `--spp N`, `--threads T` (default: all cores), scenes `cornell mclaren hill bunny`.
+**Options**: `--spp N`, `--threads T` (default: all cores), `--repeat K`, `--out <dir>`, `--baseline <dir>`, `--oidn`, `--png`, followed by one or more scene names (omit to run all scenes).
 
-
+---
 
 ## Gallery
 
-![Cornell Box](examples/CornellBox.png)
+| Volumetric Smoke Cornell Box | Rain-Soaked Shanghai F1 Track | Dispersive Crystal Monkey |
+|---|---|---|
+| ![Cornell Box](examples/cornell.png) | ![McLaren](examples/mclaren.png) | ![Monkey](examples/monkey.png) |
 
+---
 
+## References
 
-![Cornell Box](examples/CornellBox_smoke.png)
-
-## 📚 References
-
+- [Physically Based Rendering: From Theory to Implementation (PBRT v4)](https://pbr-book.org/)
+- [OpenPBR Surface Specification (1.1.1)](https://academysoftwarefoundation.github.io/OpenPBR/)
 - [Ray Tracing in One Weekend Book Series](https://github.com/RayTracing/raytracing.github.io/tree/release)
 - [DreamRender](https://github.com/GraphicsEnthusiast/DreamRender/tree/stage-3)
-- [UCSD CSE 272: Advanced Image Synthesis (Winter 2024)](https://cseweb.ucsd.edu/~tzli/cse272/wi2024/)
-
+- [UCSD CSE 272: Advanced Image Synthesis](https://cseweb.ucsd.edu/~tzli/cse272/wi2024/)

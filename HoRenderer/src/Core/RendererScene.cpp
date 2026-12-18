@@ -1148,11 +1148,11 @@ namespace RendererScene
     RenderSetup WaterCornellBox()
     {
         CameraParams camParams = {
-            16.0f / 9.0f,
-            960,
-            34.0f,
-            Vector3f(278.0f, 272.0f, -545.0f),
-            Vector3f(278.0f, 268.0f, 0.0f),
+            1.0f,
+            600,
+            41.5f,
+            Vector3f(278.0f, 278.0f, -800.0f),
+            Vector3f(278.0f, 278.0f, 0.0f),
             Vector3f(0.0f, 1.0f, 0.0f),
             0.0f,
             1.0f,

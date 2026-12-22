@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 116" width="540" height="116" role="img" aria-label="HoRenderer-CPU: Physically Based Spectral Path Tracer">
+  <defs>
+    <!-- Incoming light ray gradient -->
+    <linearGradient id="inRay" x1="8" y1="74" x2="50" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="55%" stop-color="#E2E8F0" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="1"/>
+    </linearGradient>
+
+    <!-- Prism crystal fill -->
+    <linearGradient id="prismFill" x1="30" y1="22" x2="118" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#94A3B8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <!-- Prism right facet highlight -->
+    <linearGradient id="prismFacet" x1="74" y1="22" x2="118" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- Prism border stroke -->
+    <linearGradient id="prismStroke" x1="30" y1="22" x2="118" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#93C5FD" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#C4B5FD" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <!-- Internal refracted beam -->
+    <linearGradient id="innerBeam" x1="50" y1="64" x2="103" y2="63" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0.32"/>
+    </linearGradient>
+
+    <!-- Exiting spectral fan soft glow -->
+    <linearGradient id="fanFade" x1="93" y1="63" x2="154" y2="72" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="72%" stop-color="#FFFFFF" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="fanMask">
+      <rect x="90" y="45" width="68" height="55" fill="url(#fanFade)"/>
+    </mask>
+
+    <!-- Spectral gradient for -CPU accent -->
+    <linearGradient id="cpuGrad" x1="412" y1="0" x2="524" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#F472B6"/>
+    </linearGradient>
+
+    <!-- Subtle glow filter for caustic & rays -->
+    <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Icon Group -->
+  <g id="prism-icon">
+    <!-- Exiting spectral dispersion rays (masked for smooth fade-out) -->
+    <g mask="url(#fanMask)">
+      <!-- Soft dispersion ribbon -->
+      <polygon points="93,54 154,53 154,60 95,58" fill="#FF4D6D" fill-opacity="0.22"/>
+      <polygon points="95,58 154,60 154,68 98,63" fill="#FFB703" fill-opacity="0.22"/>
+      <polygon points="98,63 154,68 154,76 100.5,67.5" fill="#2EC4B6" fill-opacity="0.22"/>
+      <polygon points="100.5,67.5 154,76 154,84 103,72" fill="#38BDF8" fill-opacity="0.22"/>
+      <polygon points="103,72 154,84 154,91 104.5,75" fill="#A855F7" fill-opacity="0.22"/>
+
+      <!-- Crisp Hero-Wavelength spectral rays -->
+      <line x1="93" y1="54.5" x2="154" y2="54.5" stroke="#FF4D6D" stroke-width="2.2" stroke-linecap="round"/>
+      <line x1="95.5" y1="59" x2="154" y2="63.5" stroke="#FFB703" stroke-width="2.2" stroke-linecap="round"/>
+      <line x1="98" y1="63.5" x2="154" y2="72.5" stroke="#2EC4B6" stroke-width="2.2" stroke-linecap="round"/>
+      <line x1="100.5" y1="68" x2="154" y2="81.5" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round"/>
+      <line x1="103" y1="72.5" x2="154" y2="90.5" stroke="#A855F7" stroke-width="2.2" stroke-linecap="round"/>
+    </g>
+
+    <!-- Incoming white ray -->
+    <line x1="8" y1="74" x2="50" y2="64" stroke="url(#inRay)" stroke-width="2.8" stroke-linecap="round" filter="url(#softGlow)"/>
+
+    <!-- Internal refracted light wedge -->
+    <polygon points="50,64 93,54 103,72.5" fill="url(#innerBeam)"/>
+
+    <!-- Optical Glass Prism -->
+    <polygon points="74,22 30,98 118,98" fill="url(#prismFill)" stroke="url(#prismStroke)" stroke-width="2.2" stroke-linejoin="round"/>
+    <!-- Subtle inner facet highlight -->
+    <polygon points="74,22 74,98 118,98" fill="url(#prismFacet)"/>
+    <!-- Top specular rim -->
+    <line x1="74" y1="23.5" x2="32.5" y2="95.5" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="1"/>
+
+    <!-- Caustic entry glint -->
+    <circle cx="50" cy="64" r="3" fill="#FFFFFF" filter="url(#softGlow)"/>
+  </g>
+
+  <!-- Wordmark Group -->
+  <g id="wordmark">
+    <text x="172" y="66" font-family="'SF Pro Display', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="46" font-weight="700" letter-spacing="-1.2" fill="#F0F6FC">
+      HoRenderer<tspan font-weight="600" fill="url(#cpuGrad)">-CPU</tspan>
+    </text>
+    <text x="174" y="93" font-family="'SF Pro Text', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" letter-spacing="2.6" fill="#8B949E">
+      PHYSICALLY BASED SPECTRAL PATH TRACER
+    </text>
+  </g>
+</svg>

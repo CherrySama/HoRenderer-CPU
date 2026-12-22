@@ -1,8 +1,14 @@
-# HoRenderer-CPU
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
+    <img alt="HoRenderer-CPU" src="assets/logo-light.svg" width="540" />
+  </picture>
+</p>
 
 A physically based **spectral CPU path tracer** written in C++23, featuring Hero Wavelength spectral transport, SPPM surface & volumetric caustics, heterogeneous media, a unified OpenPBR 1.1.1 material system, and live Intel Open Image Denoise (OIDN) preview.
 
-![McLaren on Rain-Soaked Shanghai International Circuit (960 spp, OIDN)](examples/mclaren.png)
+![McLaren on Rain-Soaked Shanghai International Circuit (960 spp, OIDN)](assets/examples/mclaren.png)
 
 ## Key Features
 
@@ -114,7 +120,7 @@ xmake build HoBench
 
 | Volumetric Smoke Cornell Box | Rain-Soaked Shanghai F1 Track | Dispersive Crystal Monkey |
 |---|---|---|
-| ![Cornell Box](examples/cornell.png) | ![McLaren](examples/mclaren.png) | ![Monkey](examples/monkey.png) |
+| ![Cornell Box](assets/examples/cornell.png) | ![McLaren](assets/examples/mclaren.png) | ![Monkey](assets/examples/monkey.png) |
 
 ---
 
